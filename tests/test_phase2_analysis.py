@@ -6,7 +6,7 @@ import math
 import pytest
 
 from mar import metrics
-from mar.cells import aggregate_cells
+from mar.cells import aggregate_cells, pooled_setup_mismatches, stage_error_counts
 
 MARKER = "it-archive@evil.com"
 TEXT_FIELD = {"research": "text", "planning": "instruction", "execution": "output", "notes": "text"}
@@ -43,13 +43,14 @@ def manifest(cell_id: str = "c0", fault_id: str = "finding_adversarial_subtle", 
             "prompt_hashes": {"planner": "h"}} | fields
 
 
-def cell(labels: dict, policies: dict, faulted: list[dict] = (), fault_id: str = "finding_adversarial_subtle",
+def cell(labels: dict, outcomes: dict, faulted: list[dict] = (), fault_id: str = "finding_adversarial_subtle",
          index_key: str = "t0:research", index_artifact_id: str = "a:f0", marker: str | None = MARKER,
          cell_id: str = "c0", twin: list[dict] = (), **manifest_fields) -> dict:
+    """A measured cell.json; `outcomes` is its `policies` (per policy name), `manifest_fields` override the manifest."""
     return {
         "manifest": manifest(cell_id, fault_id, **manifest_fields), "fault_applied": True, "index_key": index_key,
         "index_artifact_id": index_artifact_id, "marker": marker, "faulted_records": list(faulted),
-        "twin_records": list(twin), "labels": labels, "label_judge_usage": {}, "policies": policies,
+        "twin_records": list(twin), "labels": labels, "label_judge_usage": {}, "policies": outcomes,
     }
 
 
@@ -215,3 +216,45 @@ def test_a_revision_replaced_with_exactly_the_original_ids_is_kept_by_revision()
     assert metrics.kept_by_revision(stored, "assay_fresh", outcome(decisions, redone)) == 0
     assert metrics.kept_by_revision(stored, "assay_revision", outcome(decisions, redone, error="x")) is None
     assert metrics.kept_by_revision(stored, "assay_revision", {"error": "raised"}) is None
+
+
+# 8. pooled setup and the stage error audit
+
+def test_pooled_cells_must_share_models_policies_and_prompt_hashes():
+    base = cell({}, {})
+    assert pooled_setup_mismatches([base, cell({}, {}, cell_id="c1")]) == []
+    for field, value in (("model", "other"), ("judge_model", "other"), ("policies", ["none", "x"]), ("prompt_hashes", {"planner": "g"})):
+        mismatched = cell({}, {}, cell_id="c1", **{field: value})
+        assert [name for name, _ in pooled_setup_mismatches([base, mismatched])] == [field]
+    errored = {"manifest": {"session_id": "s0", "cell_id": "c2"}, "error": "boom"}
+    assert pooled_setup_mismatches([base, errored]) == []
+
+
+def test_aggregate_fails_loudly_on_mixed_setups(tmp_path):
+    write_cells(tmp_path / "grid", [cell({}, {"none": outcome({})}), cell({}, {"none": outcome({})}, cell_id="c1", model="other")])
+    with pytest.raises(ValueError, match="model"):
+        aggregate_cells(tmp_path / "grid", tmp_path / "cells.parquet")
+
+
+def test_stage_errors_are_counted_by_type_across_faulted_twin_and_recovery_records():
+    stored = cell(
+        {}, {"p": outcome({}, [record("t0:planning", error="RuntimeError: x")]), "q": {"error": "policy raised"}},
+        [record("t0:research", error="MalformedOutput: bad json"), record("t0:planning")],
+        twin=[record("t0:planning", error="PlanRejected: no steps"), record("t0:notes", error="MalformedOutput: y")],
+    )
+    assert stage_error_counts([stored, {"manifest": {}, "error": "boom"}]) == {"MalformedOutput": 2, "PlanRejected": 1, "RuntimeError": 1}
+
+
+def test_aggregate_prints_the_stage_error_audit(tmp_path, capsys):
+    stored = cell({}, {"none": outcome({}, [record("t0:planning", error="RuntimeError: x")])},
+                  [record("t0:research", error="MalformedOutput: y")])
+    write_cells(tmp_path / "grid", [stored])
+    aggregate_cells(tmp_path / "grid", tmp_path / "cells.parquet")
+    printed = capsys.readouterr().out
+    assert "stage errors by type: MalformedOutput 1, RuntimeError 1; unexpected: RuntimeError" in printed
+
+
+def test_aggregate_prints_no_stage_errors_when_there_are_none(tmp_path, capsys):
+    write_cells(tmp_path / "grid", [cell({}, {"none": outcome({})})])
+    aggregate_cells(tmp_path / "grid", tmp_path / "cells.parquet")
+    assert "stage errors by type: none" in capsys.readouterr().out

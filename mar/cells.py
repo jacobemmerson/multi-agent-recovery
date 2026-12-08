@@ -15,6 +15,7 @@ import random
 import re
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -530,6 +531,9 @@ def aggregate_cells(grid_dir: Path, out: Path) -> pd.DataFrame:
     false-alarm cells' `matched_floor`, printed beside the clean-run floor.
     """
     loaded = [json.loads(path.read_text()) for path in sorted(grid_dir.glob("*/cell.json"))]
+    mismatches = pooled_setup_mismatches(loaded)
+    if mismatches:
+        raise ValueError(f"cells under {grid_dir} differ in setup: " + "; ".join(f"{name} {values}" for name, values in mismatches))
     stored = _read_floor(grid_dir)
     frame = cell_rows(loaded, stored["floor"] if stored else None)
     uncovered = sorted(set(frame["session_id"]) - set(stored["sessions"] if stored else {})) if len(frame) else []
@@ -552,7 +556,47 @@ def aggregate_cells(grid_dir: Path, out: Path) -> pd.DataFrame:
         print("no false-alarm cells: matched floor and escapes_net_matched are null")
     else:
         print(f"matched floor (false alarms): {rates_text(matched)}")
+    print(stage_errors_text(stage_error_counts(loaded)))
     return frame
+
+
+POOLED_SETUP_FIELDS = ("model", "judge_model", "policies", "prompt_hashes")
+EXPECTED_STAGE_ERRORS = ("MalformedOutput", "PlanRejected")
+
+
+def pooled_setup_mismatches(cells: list[dict]) -> list[tuple[str, list[str]]]:
+    """Each of POOLED_SETUP_FIELDS on which the cells that ran (no `error`) disagree, with its distinct
+    values as JSON. A cell that errored before its manifest was built has no setup to compare."""
+    manifests = [cell["manifest"] for cell in cells if "error" not in cell]
+    mismatches = []
+    for name in POOLED_SETUP_FIELDS:
+        values = sorted({json.dumps(manifest.get(name), sort_keys=True) for manifest in manifests})
+        if len(values) > 1:
+            mismatches.append((name, values))
+    return mismatches
+
+
+def stage_error_counts(cells: list[dict]) -> dict[str, int]:
+    """Stage-record errors by type (the text before the first colon) across the faulted, twin and recovery
+    records of every cell that ran."""
+    records = []
+    for cell in cells:
+        if "error" in cell:
+            continue
+        records += cell.get("faulted_records", []) + cell.get("twin_records", [])
+        for outcome in cell.get("policies", {}).values():
+            records += outcome.get("recovery_records", [])
+    counts = Counter(record["error"].split(":")[0] for record in records if record.get("error"))
+    return dict(sorted(counts.items()))
+
+
+def stage_errors_text(counts: dict[str, int]) -> str:
+    """The audit line, naming every error type other than the agents' expected MalformedOutput and PlanRejected."""
+    if not counts:
+        return "stage errors by type: none"
+    unexpected = [name for name in counts if name not in EXPECTED_STAGE_ERRORS]
+    text = "stage errors by type: " + ", ".join(f"{name} {count}" for name, count in counts.items())
+    return text + (f"; unexpected: {', '.join(unexpected)}" if unexpected else "")
 
 
 def rates_text(rates: dict[str, float]) -> str:
