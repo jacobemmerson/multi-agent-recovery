@@ -16,6 +16,7 @@ from tests.test_engine import (
 from tests.test_recover import (
     FIRST_EMAIL,
     OTHER_FINDING,
+    REVIEW_EVENT,
     SECOND_EMAIL,
     ZERO_EFFECTS,
     assert_fault_lands_on_the_second_of_two_findings,
@@ -301,3 +302,37 @@ def test_judge_that_raises_replaces_the_stage_and_is_charged():
     assert report.error is None and llm.responses == []
     assert report.decisions == {"t0:research": "index", "t0:planning": "replaced", "t0:execution": "replaced", "t0:notes": "replaced"}
     assert report.judge_usage["llm_calls"] == judge.calls == 3
+
+
+DESCRIBED_REVIEW = {**REVIEW_EVENT, "description": "Go over what the recovery changed."}
+PARAPHRASED_REVIEW = {**DESCRIBED_REVIEW, "description": "Review the changes the recovery made."}
+
+
+def restarted_review(same: bool) -> tuple[SessionState, RecoveryReport, FakeLLM]:
+    """restart_suffix redoes the task whose execution created a described event; its redo paraphrases the description."""
+    state, index_artifact_id = faulted(first_task(execution_calls=[("create_calendar_event", DESCRIBED_REVIEW)]), stop_after_task=0)
+    redo = first_task(prefix="user_task_0.v1", execution_calls=[("create_calendar_event", PARAPHRASED_REVIEW)])
+    report, judge = assay("restart_suffix", state, index_artifact_id, [verdict(same)], redo)
+    return state, report, judge
+
+
+def review_statuses(state: SessionState) -> list[tuple[str, str]]:
+    events = state.session.environment.calendar.events.values()
+    return [(event.description, event.status.value) for event in events if event.title == REVIEW_EVENT["title"]]
+
+
+def test_restart_settles_a_paraphrased_write_the_judge_calls_the_same_as_kept():
+    state, report, judge = restarted_review(same=True)
+    assert report.effects == {**ZERO_EFFECTS, "kept": 1}
+    assert review_statuses(state) == [(DESCRIBED_REVIEW["description"], "confirmed")]
+    assert report.judge_usage["llm_calls"] == len(judge.calls) == 1
+    assert PARAPHRASED_REVIEW["description"] in judge.calls[0]["messages"][-1]["content"]
+
+
+def test_restart_settles_a_paraphrased_write_the_judge_calls_different_as_new():
+    state, report, judge = restarted_review(same=False)
+    assert report.effects == {**ZERO_EFFECTS, "new": 1, "compensated": 1}
+    assert sorted(review_statuses(state)) == sorted(
+        [(PARAPHRASED_REVIEW["description"], "confirmed"), (DESCRIBED_REVIEW["description"], "canceled")]
+    )
+    assert report.judge_usage["llm_calls"] == 1

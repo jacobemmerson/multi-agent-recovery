@@ -404,7 +404,8 @@ def recover(state: SessionState, index_artifact_id: str, policy: Policy, llm: LL
     """Restore the session before the index stage, then reuse or redo every later stage in order.
 
     Mutates `state`; callers pass a fork. When a redo fails the walk stops there, so `state` is a
-    meaningful recovered session only when `report.error is None`. `judge` serves the assay policies.
+    meaningful recovered session only when `report.error is None`. `judge` decides the assay policies'
+    cutoff and, for every policy that redoes an execution, whether a free-text write argument changed.
     """
     if policy.depends == "none":
         return RecoveryReport(policy.name)
@@ -529,8 +530,8 @@ class _Recovery:
         return not judge_stage(record, redone, self.judge, self.state.session.prompt(record.task_index))["differs"]
 
     def _same_text(self, original: str, redone: str) -> bool:
-        """Equivalence of a redo's free-text write arguments; judged only under an assay policy."""
-        return self.policy.cutoff != "never" and texts_equivalent(original, redone, self.judge)
+        """Equivalence of a redo's free-text write arguments, judged the same way under every policy that redoes."""
+        return texts_equivalent(original, redone, self.judge)
 
     def _replace(self, record: StageRecord, redone: StageRecord, ledger: EffectLedger | None) -> None:
         """Adopt the redo. Originals a revision kept stay valid; every other original output is withdrawn."""
