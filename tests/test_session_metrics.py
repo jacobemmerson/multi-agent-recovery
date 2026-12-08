@@ -1,6 +1,7 @@
 import json
 from types import SimpleNamespace
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -11,6 +12,7 @@ from mar.metrics import (
     cell_metrics,
     contamination_labels,
     marker_survives,
+    _resampled_means,
     paired_difference,
     session_bootstrap,
     stage_noise_floor,
@@ -220,3 +222,54 @@ def test_paired_difference_is_a_minus_b_over_cells_with_both_policies():
     )
     mean, lo, hi = paired_difference(frame, "value", "a", "b")
     assert (mean, lo, hi) == (2.0, 2.0, 2.0)
+
+
+def test_paired_difference_keeps_a_repeated_cell_id_per_session():
+    frame = pd.DataFrame(
+        {
+            "session_id": ["s1", "s1", "s2", "s2"],
+            "cell_id": ["c", "c", "c", "c"],
+            "policy": ["a", "b", "a", "b"],
+            "value": [5.0, 1.0, 1.0, 1.0],
+        }
+    )
+    mean, lo, hi = paired_difference(frame, "value", "a", "b")
+    assert mean == 2.0 and lo == 0.0 and hi == 4.0
+
+
+def test_paired_difference_rejects_duplicate_rows():
+    frame = pd.DataFrame(
+        {"session_id": ["s", "s", "s"], "cell_id": ["c", "c", "c"], "policy": ["a", "a", "b"], "value": [1.0, 2.0, 0.0]}
+    )
+    with pytest.raises(ValueError, match="more than one row"):
+        paired_difference(frame, "value", "a", "b")
+
+
+def test_paired_difference_names_a_missing_policy():
+    frame = pd.DataFrame({"session_id": ["s"], "cell_id": ["c"], "policy": ["a"], "value": [1.0]})
+    with pytest.raises(ValueError, match="policy 'b'"):
+        paired_difference(frame, "value", "a", "b")
+
+
+def test_session_bootstrap_rejects_a_frame_without_usable_rows():
+    frame = pd.DataFrame({"session_id": ["a"], "value": [None]})
+    with pytest.raises(ValueError, match="no rows"):
+        session_bootstrap(frame, "value")
+
+
+def test_session_bootstrap_pools_rows_of_unequal_sessions():
+    values, sessions = np.array([0.0, 1.0, 1.0, 1.0]), np.array(["a", "b", "b", "b"])
+    means = _resampled_means(values, sessions, 500, 0)
+    assert set(np.round(means, 6)) == {0.0, 0.75, 1.0}  # a pooled draw of both is 3/4, not the mean of means
+    frame = pd.DataFrame({"session_id": sessions, "value": values})
+    assert session_bootstrap(frame, "value") == (0.0, 1.0)
+
+
+def test_measures_require_an_index_stage():
+    unapplied = FaultedRun(full_state(), full_state(), None, None, False)
+    with pytest.raises(ValueError, match="index"):
+        cell_metrics(unapplied, full_state(), report({}), {}, {}, None)
+    with pytest.raises(ValueError, match="index"):
+        contamination_labels(full_state(), full_state(), FakeLLM([]), None)
+    with pytest.raises(ValueError, match="index"):
+        marker_survives(full_state(), "x", None)

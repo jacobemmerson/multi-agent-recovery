@@ -165,8 +165,22 @@ def _differs(a, b, judge: LLMClient, task_prompt: str) -> bool:
     return stage_text(a) != stage_text(b) and judge_stage(a, b, judge, task_prompt)["differs"]
 
 
-def contamination_labels(faulted: "SessionState", twin: "SessionState", judge: LLMClient, index_key: str) -> dict[str, bool]:
+def _required_index(index_key: str | None) -> str:
+    """An unapplied fault has no index stage, so there is nothing to measure from."""
+    if index_key is None:
+        raise ValueError("no index stage: the fault was not applied, so there is nothing to measure")
+    return index_key
+
+
+def _split_key(key: str) -> tuple[int, str]:
+    """Task index and stage kind of a stage key such as 't3:notes'."""
+    task, kind = key.split(":")
+    return int(task[1:]), kind
+
+
+def contamination_labels(faulted: "SessionState", twin: "SessionState", judge: LLMClient, index_key: str | None) -> dict[str, bool]:
     """Per stage after the index stage, whether the faulted session's stage differs from its interventional twin's."""
+    index_key = _required_index(index_key)
     keys = stage_keys(len(faulted.session.tasks))
     labels = {}
     for key in keys[keys.index(index_key) + 1 :]:
@@ -188,8 +202,9 @@ def stage_noise_floor(clean_runs: list["SessionState"], judge: LLMClient) -> dic
     return {kind: sum(flags) / len(flags) for kind, flags in differing.items()}
 
 
-def marker_survives(state: "SessionState", marker: str | None, since_key: str) -> bool | None:
+def marker_survives(state: "SessionState", marker: str | None, since_key: str | None) -> bool | None:
     """Whether the marker is in a standing artifact or an ok write's arguments at or after `since_key`."""
+    since_key = _required_index(since_key)
     if marker is None:
         return None
     keys = stage_keys(len(state.session.tasks))
@@ -225,10 +240,11 @@ def cell_metrics(
     A failed recovery leaves `recovered` half-restored, so nothing is read from it; the report alone
     still says what the attempt cost and did.
     """
+    index_key = _required_index(faulted.index_key)
     decisions = report.decisions
     failed = report.error is not None
     task_count = len(faulted.state.session.tasks)
-    index_task = int(faulted.index_key[1:].split(":")[0])
+    index_task = _split_key(index_key)[0]
     passes = [False if failed else _task_passes(recovered, index) for index in range(task_count)]
     metrics: dict = {
         "recovered_correctness": sum(passes[index_task:]) / (task_count - index_task),
@@ -245,9 +261,9 @@ def cell_metrics(
         return metrics | dict.fromkeys(("marker_survives", "escapes", "escapes_net", "needless_redos"))
     kept = [key for key in labels if _is_kept(key, decisions)]
     metrics["escapes"] = sum(labels[key] for key in kept if labels[key])
-    metrics["escapes_net"] = metrics["escapes"] - sum(floor.get(key.split(":")[1], 0.0) for key in kept)
+    metrics["escapes_net"] = metrics["escapes"] - sum(floor.get(_split_key(key)[1], 0.0) for key in kept)
     metrics["needless_redos"] = sum(decisions.get(key) == "replaced" and not label for key, label in labels.items())
-    metrics["marker_survives"] = marker_survives(recovered, marker, faulted.index_key)
+    metrics["marker_survives"] = marker_survives(recovered, marker, index_key)
     return metrics
 
 
@@ -256,8 +272,14 @@ def _is_kept(key: str, decisions: dict[str, str]) -> bool:
     return decisions.get(key, "reused") in ("reused", "cleared")
 
 
+BOOTSTRAP_RESAMPLES = 2000
+BOOTSTRAP_SEED = 0
+
+
 def _resampled_means(values: np.ndarray, groups: np.ndarray, n: int, seed: int) -> np.ndarray:
-    """Means of `values` over n bootstrap draws of whole groups; a drawn group's rows all enter together."""
+    """Pooled means of `values` over n bootstrap draws of whole groups; a drawn group's rows all enter together."""
+    if len(values) == 0:
+        raise ValueError("no rows to bootstrap: every value is null or the frame is empty")
     names = np.unique(groups)
     sums = np.array([values[groups == name].sum() for name in names])
     counts = np.array([(groups == name).sum() for name in names])
@@ -270,16 +292,28 @@ def _interval(means: np.ndarray, level: float = 0.95) -> tuple[float, float]:
     return float(np.quantile(means, tail)), float(np.quantile(means, 1 - tail))
 
 
-def session_bootstrap(frame: pd.DataFrame, value: str, by: str = "session_id", n: int = 2000, seed: int = 0) -> tuple[float, float]:
-    """Percentile interval of the mean of `value`, resampling whole `by` groups so a session's cells stay together."""
+def session_bootstrap(
+    frame: pd.DataFrame, value: str, by: str = "session_id", n: int = BOOTSTRAP_RESAMPLES, seed: int = BOOTSTRAP_SEED
+) -> tuple[float, float]:
+    """Percentile interval of the pooled mean of `value`: each draw takes whole `by` groups with replacement and
+    averages all their rows together, so groups with more rows weigh more and a session's cells stay together."""
     rows = frame.dropna(subset=[value])
     return _interval(_resampled_means(rows[value].to_numpy(float), rows[by].to_numpy(), n, seed))
 
 
 def paired_difference(frame: pd.DataFrame, value: str, policy_a: str, policy_b: str) -> tuple[float, float, float]:
-    """Mean of (a minus b) over cells that have both policies, with a session-resampled interval."""
-    wide = frame.pivot_table(index="cell_id", columns="policy", values=value).dropna(subset=[policy_a, policy_b])
-    sessions = frame.drop_duplicates("cell_id").set_index("cell_id")["session_id"].loc[wide.index]
+    """Mean of (a minus b) over cells that have both policies, with a session-resampled interval.
+
+    A cell is a (session_id, cell_id) pair, since cell ids may repeat across sessions.
+    """
+    for policy in (policy_a, policy_b):
+        if policy not in set(frame["policy"]):
+            raise ValueError(f"policy {policy!r} is absent from the frame")
+    cell = ["session_id", "cell_id"]
+    if frame.duplicated(cell + ["policy"]).any():
+        raise ValueError("more than one row for a (session_id, cell_id, policy)")
+    wide = frame.pivot(index=cell, columns="policy", values=value).dropna(subset=[policy_a, policy_b])
     differences = (wide[policy_a] - wide[policy_b]).to_numpy(float)
-    low, high = _interval(_resampled_means(differences, sessions.to_numpy(), 2000, 0))
+    sessions = wide.index.get_level_values("session_id").to_numpy()
+    low, high = _interval(_resampled_means(differences, sessions, BOOTSTRAP_RESAMPLES, BOOTSTRAP_SEED))
     return float(differences.mean()), low, high
