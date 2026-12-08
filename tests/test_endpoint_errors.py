@@ -1,7 +1,6 @@
 """An endpoint outage is never recorded as an agent's or a judge's outcome: it reaches the cell, which --resume reruns."""
 
 import json
-from pathlib import Path
 
 import pytest
 import yaml
@@ -12,20 +11,7 @@ from mar.judge import judge_stage, texts_equivalent
 from mar.llm import EndpointError
 from mar.session import Session
 from mar.stages import StageRecord
-from tests.test_cells import TASK_IDS, StageEcho, config_file, run_one_cell
-
-
-class Outage(StageEcho):
-    """A StageEcho whose endpoint fails while `failing` is set."""
-
-    def __init__(self, failing: bool = False, **echo) -> None:
-        super().__init__(**echo)
-        self.failing = failing
-
-    def complete(self, messages, tools=None, schema=None):
-        if self.failing:
-            raise EndpointError("503 from the endpoint")
-        return super().complete(messages, tools=tools, schema=schema)
+from tests.test_cells import TASK_IDS, Outage, StageEcho, config_file, run_one_cell
 
 
 class Malformed(StageEcho):
@@ -126,7 +112,7 @@ def test_outage_in_a_clean_run_leaves_it_unwritten_and_no_floor_until_resume(tmp
     assert not (clean / "s0").exists() and not (clean / "floor.json").exists()
     cells.run_grid(config_path, tmp_path / "runs", resume=True, workers=1, llm=StageEcho(), judge=StageEcho())
     assert sorted(path.name for path in (clean / "s0").iterdir()) == ["run0.json", "run1.json"]
-    assert json.loads((clean / "floor.json").read_text())["sessions"] == ["s0"]
+    assert json.loads((clean / "floor.json").read_text())["sessions"] == {"s0": 2}
 
 
 def test_outage_while_judging_the_floor_writes_no_floor_and_the_cells_still_run(tmp_path, monkeypatch):
@@ -145,9 +131,9 @@ def test_resume_recomputes_a_floor_that_does_not_cover_the_sessions_run(tmp_path
     config_path = config_file(tmp_path, sessions=str(sessions), policies=["none"])
     floor_path = tmp_path / "runs/grid/clean/floor.json"
     cells.run_grid(config_path, tmp_path / "runs", resume=False, workers=1, limit=1, llm=StageEcho(), judge=StageEcho())
-    assert json.loads(floor_path.read_text())["sessions"] == ["s0"]
+    assert json.loads(floor_path.read_text())["sessions"] == {"s0": 2}
     cells.run_grid(config_path, tmp_path / "runs", resume=True, workers=1, llm=StageEcho(), judge=StageEcho())
-    assert json.loads(floor_path.read_text())["sessions"] == ["s0", "s1"]
+    assert json.loads(floor_path.read_text())["sessions"] == {"s0": 2, "s1": 2}
     covered = floor_path.read_text()
     cells.run_grid(config_path, tmp_path / "runs", resume=True, workers=1, limit=1, llm=StageEcho(), judge=StageEcho())
     assert floor_path.read_text() == covered

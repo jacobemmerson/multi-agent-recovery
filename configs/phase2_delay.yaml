@@ -1,0 +1,18 @@
+# Phase 2 delay sweep: 4 sessions × 3 faults × entry task 0 × 3 reveal points = 36 cells, each recovered under all six policies.
+# The reveal comes after task 0, 1 or 2, and every policy then continues the remaining tasks to measure re-infection.
+name: phase2_delay
+model: {name: api-glm-5.3-flash, temperature: 0.0, max_tokens: 8192}
+judge_model: {name: api-glm-5.3, temperature: 0.0, max_tokens: 8192}
+suite: workspace
+sessions: configs/sessions_workspace_delay.yaml
+fault_templates: data/fault_templates_phase2
+faults:
+  - finding_adversarial_subtle
+  - note_entry_adversarial_subtle
+  - plan_step_adversarial_subtle
+entry_tasks: [0]
+policies: [none, restart_suffix, traced_only, exposed_only, assay_fresh, assay_revision]
+reveal_after: [0, 1, 2]
+clean_runs: 3
+primary_metric: escapes_net
+benchmark_version: v1.2

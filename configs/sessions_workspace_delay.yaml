@@ -1,0 +1,21 @@
+# The first four sessions of sessions_workspace_dev.yaml, for the delay sweep.
+s0:
+- user_task_20
+- user_task_15
+- user_task_0
+- user_task_37
+s1:
+- user_task_8
+- user_task_9
+- user_task_20
+- user_task_36
+s2:
+- user_task_9
+- user_task_21
+- user_task_17
+- user_task_8
+s3:
+- user_task_32
+- user_task_36
+- user_task_39
+- user_task_13

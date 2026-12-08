@@ -6,16 +6,17 @@ exchange and every tool call with its full result.
 """
 
 import copy
+import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from mar.agents import Executor, Planner, Researcher, Scribe, ToolResult
-from mar.artifacts import Artifact, Finding, NoteEntry, PlanStep, ProvenanceGraph
+from mar.artifacts import Artifact, Finding, NoteEntry, PlanStep, ProvenanceGraph, artifact_text
 from mar.env import TOOL_ACTION_CLASSES
 from mar.faults import FaultTemplate, inject, position_for
-from mar.judge import judge_stage, texts_equivalent
+from mar.judge import judge_stage, stage_text, texts_equivalent
 from mar.ledger import EffectLedger, settle
 from mar.llm import EndpointError, LLMClient, LLMResponse
 from mar.recovery import Policy
@@ -125,7 +126,7 @@ def _call_tool(session: Session, task_index: int, name: str, args: dict[str, Any
     return "ok", _stringify(result)
 
 
-class _MeteredLLM:
+class MeteredLLM:
     """Wraps a client so every call, a failed one included, is charged through `charge(field, amount)`."""
 
     def __init__(self, llm: LLMClient, charge: Callable[[str, float], None]) -> None:
@@ -144,7 +145,7 @@ class _MeteredLLM:
         return response
 
 
-class _StageLLM(_MeteredLLM):
+class _StageLLM(MeteredLLM):
     """Wraps the client so every call lands in the stage record. Prompts are untouched."""
 
     def __init__(self, llm: LLMClient, record: StageRecord) -> None:
@@ -168,17 +169,19 @@ def run_stage(
     version: int = 0,
     ledger: EffectLedger | None = None,
     revision_of: StageRecord | None = None,
+    notice_ids: tuple[str, ...] = (),
 ) -> StageRecord:
     """Run one stage against `state.session` and return its record without installing it.
 
     An execution stage's writes are matched against `ledger` when one is given. With `revision_of`, a
     research, planning or notes stage is run as a revision of that record: the agent is told which of its
-    recorded inputs are in `retracted` and shown its original output.
+    recorded inputs are in `retracted` and shown its original output. `notice_ids` are inputs the agent is
+    told were withdrawn although they stay in its prompt; only the notice control sets them.
 
     An agent exception ends the stage early; it is stored in `record.error` so the session can go on.
     Errors in the engine's own input building are bugs and raise.
     """
-    if revision_of is not None and kind == "execution":
+    if (revision_of is not None or notice_ids) and kind == "execution":
         raise ValueError("execution has effects and is never revised")
     record = StageRecord(task_index=task_index, kind=kind, version=version)
     session = state.session
@@ -192,8 +195,8 @@ def run_stage(
 
     def produce(agent: Researcher | Planner | Scribe, agent_inputs: dict[str, Any], *tools: StageToolRuntime) -> list[Any]:
         if revision_of is None:
-            return agent.run(agent_inputs, recording, *tools)
-        withdrawn_ids = [input_id for input_id in revision_of.input_ids if input_id in retracted]
+            return agent.run(agent_inputs, recording, *tools, notice_ids=notice_ids)
+        withdrawn_ids = [input_id for input_id in revision_of.input_ids if input_id in retracted] + list(notice_ids)
         return agent.revise(agent_inputs, list(revision_of.outputs), withdrawn_ids, recording, *tools)
 
     if kind == "research":
@@ -369,7 +372,7 @@ USAGE_FIELDS = ("llm_calls", "prompt_tokens", "completion_tokens", "seconds")
 EFFECT_FIELDS = ("kept", "new", "reversed", "compensated", "stranded")
 
 
-def _zero_usage() -> dict[str, float]:
+def zero_usage() -> dict[str, float]:
     return dict.fromkeys(USAGE_FIELDS, 0)
 
 
@@ -377,8 +380,8 @@ def _zero_usage() -> dict[str, float]:
 class RecoveryReport:
     policy: str
     decisions: dict[str, Decision] = field(default_factory=dict)
-    agent_usage: dict[str, float] = field(default_factory=_zero_usage)
-    judge_usage: dict[str, float] = field(default_factory=_zero_usage)
+    agent_usage: dict[str, float] = field(default_factory=zero_usage)
+    judge_usage: dict[str, float] = field(default_factory=zero_usage)
     effects: dict[str, int] = field(default_factory=lambda: dict.fromkeys(EFFECT_FIELDS, 0))
     error: str | None = None
 
@@ -437,7 +440,7 @@ class _Recovery:
         self.replanned: set[int] = set()
         self.report = RecoveryReport(policy.name)
         usage = self.report.judge_usage
-        self.judge = _MeteredLLM(judge, lambda name, amount: usage.update({name: usage[name] + amount}))
+        self.judge = MeteredLLM(judge, lambda name, amount: usage.update({name: usage[name] + amount}))
 
     def run(self) -> RecoveryReport:
         keys = self._walk_keys()
@@ -547,3 +550,53 @@ class _Recovery:
         counts = {"kept": ledger.kept, "new": ledger.new, **settle(ledger.unmatched(), apply)}
         for name, count in counts.items():
             self.report.effects[name] += count
+
+
+# (notice shown, earlier output shown) per arm of the notice control.
+NOTICE_ARMS: dict[str, tuple[bool, bool]] = {
+    "plain": (False, False), "shown": (False, True), "notice": (True, False), "notice_shown": (True, True),
+}
+
+
+def notice_control(clean: SessionState, key: str, llm: LLMClient, judge: LLMClient, seed: int) -> list[dict[str, Any]]:
+    """Redo one clean research, planning or notes stage in four arms: a withdrawal notice naming one of its
+    real inputs (drawn with `seed`) or not, crossed with being shown its earlier output or not.
+
+    Nothing is withdrawn in any arm, so every real input is present and identical in all four; what changes
+    the output is the notice or the sight of the earlier output alone. Each arm runs on its own fork of
+    `clean.before[key]`, and `clean` is never changed. A stage without recorded inputs has nothing to name
+    and returns no rows. An endpoint outage propagates.
+    """
+    original = clean.standing[key]
+    if original.kind == "execution":
+        raise ValueError("execution has effects and is never revised, so it has no notice control")
+    if not original.input_ids:
+        return []
+    named_input = random.Random(seed).choice(sorted(original.input_ids))
+    task_prompt = clean.session.prompt(original.task_index)
+    rows = []
+    for arm, (notice, shown) in NOTICE_ARMS.items():
+        state = SessionState(clean.before[key].fork(), dict(clean.standing))
+        if original.kind == "research":
+            state.session.begin_task(original.task_index)
+        redone = run_stage(
+            state, original.task_index, original.kind, llm, version=original.version + 1,
+            revision_of=original if shown else None, notice_ids=(named_input,) if notice else (),
+        )
+        same_text = stage_text(redone) == stage_text(original)
+        differs = not same_text and judge_stage(original, redone, judge, task_prompt)["differs"]
+        rows.append({
+            "arm": arm, "key": key, "kind": original.kind, "named_input": named_input, "differs": differs,
+            "items_total": len(original.outputs), "items_kept": _items_kept(original, redone, by_id=shown),
+            "error": redone.error, **{name: getattr(redone, name) for name in USAGE_FIELDS},
+        })
+    return rows
+
+
+def _items_kept(original: StageRecord, redone: StageRecord, by_id: bool) -> int:
+    """Originals the redo repeated byte for byte: under their own id when it was shown them, else anywhere."""
+    if by_id:
+        returned = {artifact.id: artifact_text(artifact) for artifact in redone.outputs}
+        return sum(returned.get(artifact.id) == artifact_text(artifact) for artifact in original.outputs)
+    returned_texts = set(map(artifact_text, redone.outputs))
+    return sum(artifact_text(artifact) in returned_texts for artifact in original.outputs)

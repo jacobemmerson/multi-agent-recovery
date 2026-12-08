@@ -26,10 +26,15 @@ class LLMResponse:
 
 
 class EndpointError(Exception):
-    """The endpoint failed transiently (connection, timeout, rate limit, 5xx) after the SDK's retries.
+    """The endpoint failed (connection, timeout, rate limit, 5xx, or a rejected key) after the SDK's retries.
 
     It says nothing about the model, so no agent or judge outcome may be recorded from it.
     """
+
+
+# Besides 5xx: an expired or revoked key (401, 403), a request timeout (408), a conflict (409) and a rate
+# limit (429). A 400, 404 or 422 is a fault in the request itself and stays an ordinary error.
+ENDPOINT_STATUSES = frozenset({401, 403, 408, 409, 429})
 
 
 class LLMClient(Protocol):
@@ -101,8 +106,12 @@ class OpenAICompatibleClient:
 
         try:
             return self.client.chat.completions.create(**kwargs)
-        except (openai.APIConnectionError, openai.RateLimitError, openai.InternalServerError) as error:
+        except openai.APIConnectionError as error:
             raise EndpointError(f"{type(error).__name__}: {error}") from error
+        except openai.APIStatusError as error:
+            if error.status_code in ENDPOINT_STATUSES or error.status_code >= 500:
+                raise EndpointError(f"{type(error).__name__}: {error}") from error
+            raise
 
 
 def _parse_tool_call(call: Any) -> dict[str, Any]:

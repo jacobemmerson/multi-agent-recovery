@@ -2,7 +2,8 @@
 
 A cell is one session, one fault, one entry task and one reveal point. Every policy recovers from
 its own fork of the same faulted state, so the policies' outcomes are paired. A cell is written whole
-to <runs>/<grid name>/<cell_id>/cell.json, and a resumed grid skips every cell written without an error.
+to <runs>/<grid name>/<cell_id>/cell.json, and a resumed grid skips every cell written without an error
+by the same setup. Net escapes are not stored: they are netted against the grid's floor at aggregate time.
 """
 
 import dataclasses
@@ -11,35 +12,47 @@ import json
 import os
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
+from mar.agents import prompt_hashes
 from mar.config import SessionGridConfig, load_session_grid, load_sessions
 from mar.engine import (
     FaultedRun,
     SessionFault,
     SessionState,
-    _MeteredLLM,
-    _zero_usage,
+    MeteredLLM,
     continue_session,
+    notice_control,
     recover,
+    replay,
     run_faulted_session,
     run_session,
     run_twin,
+    zero_usage,
 )
 from mar.faults import FaultTemplate, load_templates
-from mar.llm import EndpointError, LLMClient
-from mar.metrics import cell_metrics, cell_rows, contamination_labels, stage_noise_floor
+from mar.llm import EndpointError, LLMClient, OpenAICompatibleClient
+from mar.metrics import cell_metrics, cell_rows, contamination_labels, reinfection, stage_noise_floor
 from mar.recovery import SESSION_POLICIES
 from mar.run import build_manifest, run_jobs
 from mar.session import Session
-from mar.stages import StageRecord, stage_key
+from mar.stages import StageKind, StageRecord, stage_key
 
 FALSE_ALARM = "false_alarm"
 POSITION_SEED = 0
+
+# What decides a stored result, compared on --resume. The git sha is left out: unrelated commits change it.
+CLEAN_SETUP_FIELDS = ("suite", "session_id", "task_ids", "benchmark_version", "model_settings", "prompt_hashes")
+CELL_SETUP_FIELDS = CLEAN_SETUP_FIELDS + (
+    "fault_id", "entry_task", "reveal_after", "policies", "judge_settings", "templates_hash",
+)
+# A floor also depends on each session's task ids, stored beside these in floor.json.
+FLOOR_SETUP_FIELDS = ("suite", "benchmark_version", "model_settings", "prompt_hashes", "judge_settings")
 
 
 @dataclass(frozen=True)
@@ -62,15 +75,25 @@ class Cell:
 
 
 def expand_cells(config: SessionGridConfig) -> list[Cell]:
-    """Every session × fault × entry task × reveal point, in that nesting order."""
+    """Every session × fault × entry task × reveal point, in that nesting order. A config that names an
+    unknown fault or policy, an empty dimension, or an entry task past the end of a session, is rejected
+    before anything runs."""
+    for name in ("entry_tasks", "faults", "policies", "reveal_after"):
+        if not getattr(config, name):
+            raise ValueError(f"{name} is empty in {config.name}: the grid would have no cells")
     template_ids = {template.id for template in load_templates(config.fault_templates)}
     unknown = [fault for fault in config.faults if fault != FALSE_ALARM and fault not in template_ids]
     unknown += [policy for policy in config.policies if policy not in SESSION_POLICIES]
     if unknown:
         raise ValueError(f"unknown faults or policies in {config.name}: {unknown}")
+    sessions = load_sessions(config.sessions)
+    last_entry = max(config.entry_tasks)
+    short = [f"{session_id} has {len(task_ids)} tasks" for session_id, task_ids in sessions.items() if last_entry >= len(task_ids)]
+    if short:
+        raise ValueError(f"entry task {last_entry} is past the end of a session: {', '.join(short)}")
     return [
         Cell(session_id, fault_id, entry_task, reveal_after)
-        for session_id in load_sessions(config.sessions)
+        for session_id in sessions
         for fault_id in config.faults
         for entry_task in config.entry_tasks
         for reveal_after in config.reveal_after
@@ -87,17 +110,23 @@ def spread_across_faults(cells: list[Cell]) -> list[Cell]:
     return [cell for round_ in rounds for cell in round_ if cell is not None]
 
 
-def write_json_atomic(path: Path, data: Any) -> None:
-    """Write beside `path`, then rename over it, so a killed run never leaves `path` half-written."""
+def write_atomic(path: Path, write: Callable[[Path], None]) -> None:
+    """`write` a file beside `path`, then rename it over `path`, so a killed run never leaves `path`
+    half-written."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    handle = tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False)
+    handle = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False)
+    handle.close()
+    temporary = Path(handle.name)
     try:
-        with handle:
-            json.dump(data, handle, indent=1, default=str)
-        os.replace(handle.name, path)
+        write(temporary)
+        os.replace(temporary, path)
     except BaseException:
-        Path(handle.name).unlink(missing_ok=True)
+        temporary.unlink(missing_ok=True)
         raise
+
+
+def write_json_atomic(path: Path, data: Any) -> None:
+    write_atomic(path, lambda temporary: temporary.write_text(json.dumps(data, indent=1, default=str)))
 
 
 def _records(records: list[StageRecord]) -> list[dict]:
@@ -108,10 +137,64 @@ def _floor_path(grid_dir: Path) -> Path:
     return grid_dir / "clean" / "floor.json"
 
 
-def load_floor(grid_dir: Path) -> dict[str, float]:
-    """The grid's noise floor per stage kind; empty until the clean runs have produced one."""
+def _read_floor(grid_dir: Path) -> dict[str, Any] | None:
+    """floor.json: the floor per stage kind and the clean runs per session it was computed from."""
     path = _floor_path(grid_dir)
-    return json.loads(path.read_text())["floor"] if path.exists() else {}
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def _cell_manifest(cell: Cell, config: SessionGridConfig) -> dict[str, Any]:
+    task_ids = load_sessions(config.sessions)[cell.session_id]
+    manifest = build_manifest(
+        config, run_id=cell.cell_id, suite=config.suite, task_id=task_ids[cell.entry_task], condition="cell",
+        fault_id=cell.fault_id, repeat=0, seed=POSITION_SEED,
+    )
+    return manifest | dataclasses.asdict(cell) | {
+        "model_settings": config.model.model_dump(),
+        "cell_id": cell.cell_id, "task_ids": task_ids, "policies": config.policies,
+        "judge_model": config.judge_model.name, "judge_settings": config.judge_model.model_dump(),
+        "frozen_git_sha": config.frozen_git_sha,
+    }
+
+
+def _clean_manifest(session_id: str, run: int, config: SessionGridConfig) -> dict[str, Any]:
+    task_ids = load_sessions(config.sessions)[session_id]
+    manifest = build_manifest(
+        config, run_id=f"{session_id}-clean-run{run}", suite=config.suite, task_id=task_ids[0], condition="clean",
+        fault_id=None, repeat=run, seed=POSITION_SEED,
+    )
+    return manifest | {"session_id": session_id, "task_ids": task_ids, "model_settings": config.model.model_dump()}
+
+
+def _same_setup(path: Path, expected: dict[str, Any], fields: tuple[str, ...]) -> bool:
+    """Whether the file at `path` was written without error by the setup that `expected` describes.
+    A missing or unreadable file was not, so it is rerun."""
+    try:
+        stored = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    return "error" not in stored and all(stored.get("manifest", {}).get(name) == expected[name] for name in fields)
+
+
+def _floor_setup(config: SessionGridConfig, session_ids: list[str]) -> dict[str, Any]:
+    """What decides a floor: the clean runs' setup and the judge's. Stored in floor.json, so aggregate
+    can check it against the cells' manifests."""
+    sessions = load_sessions(config.sessions)
+    return {
+        "setup": {
+            "suite": config.suite, "benchmark_version": config.benchmark_version,
+            "model_settings": config.model.model_dump(), "prompt_hashes": prompt_hashes(),
+            "judge_settings": config.judge_model.model_dump(),
+        },
+        "task_ids": {session_id: sessions[session_id] for session_id in session_ids},
+    }
+
+
+def _floor_fits(stored: dict[str, Any], manifest: dict[str, Any]) -> bool:
+    """Whether a floor was computed for the setup of the cell whose manifest this is."""
+    setup = stored.get("setup", {})
+    same_setup = all(name in setup and manifest.get(name) == setup[name] for name in FLOOR_SETUP_FIELDS)
+    return same_setup and stored.get("task_ids", {}).get(manifest["session_id"]) == manifest["task_ids"]
 
 
 def _session_fault(cell: Cell, templates: dict[str, FaultTemplate]) -> SessionFault:
@@ -124,28 +207,18 @@ def _session_fault(cell: Cell, templates: dict[str, FaultTemplate]) -> SessionFa
 
 def run_cell(cell: Cell, config: SessionGridConfig, llm: LLMClient, judge: LLMClient, runs_dir: Path) -> Path:
     """Run one cell and write its cell.json; any exception outside a policy is written as the cell's `error`."""
-    grid_dir = runs_dir / config.name
-    directory = grid_dir / cell.cell_id
-    task_ids = load_sessions(config.sessions)[cell.session_id]
-    manifest = build_manifest(
-        config, run_id=cell.cell_id, suite=config.suite, task_id=task_ids[cell.entry_task], condition="cell",
-        fault_id=cell.fault_id, repeat=0, seed=POSITION_SEED,
-    )
-    manifest |= dataclasses.asdict(cell) | {
-        "cell_id": cell.cell_id, "task_ids": task_ids, "policies": config.policies,
-        "judge_model": config.judge_model.name, "frozen_git_sha": config.frozen_git_sha,
-    }
+    directory = runs_dir / config.name / cell.cell_id
+    manifest: dict[str, Any] = dataclasses.asdict(cell) | {"cell_id": cell.cell_id}
     try:
-        outcome = _measure(cell, config, task_ids, llm, judge, load_floor(grid_dir))
+        manifest = _cell_manifest(cell, config)
+        outcome = _measure(cell, config, manifest["task_ids"], llm, judge)
     except Exception as error:  # noqa: BLE001 -- the grid goes on; --resume reruns this cell
         outcome = {"error": f"{type(error).__name__}: {error}"}
     write_json_atomic(directory / "cell.json", {"manifest": manifest} | outcome)
     return directory
 
 
-def _measure(
-    cell: Cell, config: SessionGridConfig, task_ids: list[str], llm: LLMClient, judge: LLMClient, floor: dict[str, float]
-) -> dict[str, Any]:
+def _measure(cell: Cell, config: SessionGridConfig, task_ids: list[str], llm: LLMClient, judge: LLMClient) -> dict[str, Any]:
     """Faulted session to the reveal point, then its interventional twin and labels, then every policy."""
     templates = {template.id: template for template in load_templates(config.fault_templates)}
     fault = _session_fault(cell, templates)
@@ -163,13 +236,14 @@ def _measure(
     if not faulted.applied:
         return measured
     twin = run_twin(faulted, llm, stop_after_task=stop_after_task)
-    label_usage = _zero_usage()
-    label_judge = _MeteredLLM(judge, lambda name, amount: label_usage.update({name: label_usage[name] + amount}))
+    label_usage = zero_usage()
+    label_judge = MeteredLLM(judge, lambda name, amount: label_usage.update({name: label_usage[name] + amount}))
     labels = contamination_labels(faulted.state, twin, label_judge, faulted.index_key)
     remaining = stop_after_task is not None and stop_after_task < len(task_ids) - 1
     continue_from = stage_key(stop_after_task + 1, "research") if remaining else None
+    recovery_end_key = None if stop_after_task is None else stage_key(stop_after_task, "notes")
     policies = {
-        name: _recover_under(name, faulted, llm, judge, labels, floor, marker, continue_from) for name in config.policies
+        name: _recover_under(name, faulted, llm, judge, labels, marker, continue_from, recovery_end_key) for name in config.policies
     }
     return measured | {
         "twin_records": _records(twin.history),
@@ -185,13 +259,14 @@ def _recover_under(
     llm: LLMClient,
     judge: LLMClient,
     labels: dict[str, bool],
-    floor: dict[str, float],
     marker: str | None,
     continue_from: str | None,
+    recovery_end_key: str | None,
 ) -> dict[str, Any]:
     """One policy on its own fork of the faulted state, so no policy sees another's changes.
 
     A failed recovery is not continued: its state is only meaningful when the report has no error.
+    Re-infection is the marker in the continuation's work, so it is None when nothing was continued.
     An endpoint outage propagates to the cell: a paired cell missing one policy is not usable.
     """
     try:
@@ -206,9 +281,15 @@ def _recover_under(
             started = time.perf_counter()
             continue_session(state, llm, from_key=continue_from)
             continuation_seconds = time.perf_counter() - started
+        metrics = _metrics_without_net(cell_metrics(faulted, state, report, labels, {}, marker))
+        continued = state.history[first_continued:]
+        metrics["reinfection"] = None
+        if continued and recovery_end_key is not None:
+            metrics["reinfection"] = reinfection(state, marker, recovery_end_key)
+        metrics |= _continuation_usage(continued)
         return {
             "report": dataclasses.asdict(report),
-            "metrics": cell_metrics(faulted, state, report, labels, floor, marker),
+            "metrics": metrics,
             "recovery_wall_seconds": recovery_seconds,
             "continuation_wall_seconds": continuation_seconds,
             "recovery_records": _records(state.history[first_record:first_continued]),
@@ -218,6 +299,19 @@ def _recover_under(
         raise
     except Exception as error:  # noqa: BLE001 -- one policy's failure must not cost the others
         return {"error": f"{type(error).__name__}: {error}"}
+
+
+def _continuation_usage(records: list[StageRecord]) -> dict[str, float]:
+    """Usage of the continued stages alone, apart from the recovery's, which the report carries."""
+    return {
+        f"continuation_{name}": sum(getattr(record, name) for record in records)
+        for name in ("llm_calls", "prompt_tokens", "completion_tokens", "seconds")
+    }
+
+
+def _metrics_without_net(metrics: dict[str, Any]) -> dict[str, Any]:
+    """`escapes_net` depends on the grid's floor, which may not exist yet, so aggregate computes it."""
+    return {name: value for name, value in metrics.items() if name != "escapes_net"}
 
 
 def _clean_run_path(grid_dir: Path, session_id: str, run: int) -> Path:
@@ -232,6 +326,28 @@ def _load_clean_run(path: Path, config: SessionGridConfig) -> SessionState:
     return SessionState(session, {record.key: record for record in records}, records)
 
 
+def load_clean_state(path: Path, config: SessionGridConfig) -> SessionState:
+    """A saved clean run rebuilt as the engine left it, environment and `before` forks included.
+
+    Clean runs are saved without environment snapshots, so each stage's recorded tool calls are replayed
+    on a fresh session in order, with the engine's task boundaries. The tool clock is frozen, so every
+    result must match the recorded one; a mismatch means the record cannot be trusted and raises.
+    """
+    data = json.loads(path.read_text())
+    state = SessionState(Session(config.suite, data["task_ids"], config.benchmark_version))
+    for record in map(StageRecord.model_validate, data["records"]):
+        state.before[record.key] = state.session.fork()
+        if record.kind == "research":
+            state.session.begin_task(record.task_index)
+        if not replay(state.session, record.task_index, record, compare=True):
+            raise ValueError(f"{path}: replaying {record.key} gave a tool result unlike the recorded one")
+        state.standing[record.key] = record
+        state.history.append(record)
+        if record.kind == "notes":
+            state.session.end_task(record.task_index)
+    return state
+
+
 def _mean_floor(session_floors: list[dict[str, float]]) -> dict[str, float]:
     """Per stage kind, the mean over sessions. Every session has `clean_runs` runs of the same stages, so
     each contributes the same number of pairs and this equals pooling the pairs of all sessions."""
@@ -244,38 +360,69 @@ def _mean_floor(session_floors: list[dict[str, float]]) -> dict[str, float]:
 
 def _run_clean_sessions(
     config: SessionGridConfig, session_ids: list[str], grid_dir: Path, resume: bool, workers: int, llm: LLMClient
-) -> None:
-    """`clean_runs` fault-free runs of each session; a run that raises is reported and retried by --resume."""
+) -> int:
+    """`clean_runs` fault-free runs of each session; returns how many were written.
+
+    With --resume a stored run is kept only if the same setup wrote it. A run that raises, an endpoint
+    outage included, is reported and left unwritten, so --resume reruns it.
+    """
     sessions = load_sessions(config.sessions)
+    written: list[str] = []
+    changed: list[str] = []
 
     def run_one(job: tuple[str, int]) -> None:
         session_id, run = job
         path = _clean_run_path(grid_dir, session_id, run)
-        if resume and path.exists():
-            return
         try:
+            manifest = _clean_manifest(session_id, run, config)
+            if resume and path.exists():
+                if _same_setup(path, manifest, CLEAN_SETUP_FIELDS):
+                    return
+                changed.append(f"{session_id}/{path.name}")
             state = run_session(Session(config.suite, sessions[session_id], config.benchmark_version), llm)
-            write_json_atomic(path, {"session_id": session_id, "task_ids": sessions[session_id], "records": _records(state.history)})
+            write_json_atomic(path, {"manifest": manifest, "task_ids": sessions[session_id], "records": _records(state.history)})
+            written.append(f"{session_id}/{path.name}")
             print(f"clean {session_id} run{run} done", flush=True)
         except Exception as error:  # noqa: BLE001 -- the grid goes on; --resume reruns this clean run
             print(f"clean {session_id} run{run} ERROR {type(error).__name__}: {error}", flush=True)
 
     run_jobs([(session_id, run) for session_id in session_ids for run in range(config.clean_runs)], run_one, workers)
+    if changed:
+        print(f"{len(changed)} clean runs rerun because their setup changed or their file was unreadable", flush=True)
+    return len(written)
 
 
-def _write_floor(config: SessionGridConfig, session_ids: list[str], grid_dir: Path, resume: bool, judge: LLMClient) -> None:
-    """The grid's noise floor from the clean runs of `session_ids`, written once every clean run exists.
+def _write_floor(
+    config: SessionGridConfig, session_ids: list[str], grid_dir: Path, resume: bool, clean_written: int, judge: LLMClient
+) -> None:
+    """The grid's noise floor from the clean runs of `session_ids`, written only when every clean run was
+    written by the current setup. A run that failed in this invocation may have left an older file, which
+    its manifest then marks as untrusted.
 
-    On --resume an existing floor is kept if it covers these sessions; one from a shorter --limit run that
-    does not cover them is recomputed over all of them. A missing clean run or an endpoint outage while
-    judging leaves no floor; cells then run with an empty floor, and --resume computes it.
+    floor.json records the clean runs per session and the setup it was computed from. On --resume it is
+    kept only if no clean run was written since and it covers these sessions under this setup; a floor
+    from a shorter --limit run is recomputed over all of them. An untrusted clean run or an endpoint
+    outage while judging leaves no new floor, and --resume computes it later; cells do not depend on it,
+    since aggregate nets against it.
     """
-    path = _floor_path(grid_dir)
-    if resume and path.exists() and set(session_ids) <= set(json.loads(path.read_text())["sessions"]):
-        return
-    paths = {session_id: [_clean_run_path(grid_dir, session_id, run) for run in range(config.clean_runs)] for session_id in session_ids}
-    if not all(run_path.exists() for run_paths in paths.values() for run_path in run_paths):
-        print("noise floor not written: a clean run is missing; rerun with --resume", flush=True)
+    stored = _read_floor(grid_dir)
+    setup = _floor_setup(config, session_ids)
+    if resume and stored is not None and clean_written == 0:
+        covered = all(stored["sessions"].get(session_id) == config.clean_runs for session_id in session_ids)
+        same_task_ids = all(stored.get("task_ids", {}).get(session_id) == setup["task_ids"][session_id] for session_id in session_ids)
+        if covered and same_task_ids and stored.get("setup") == setup["setup"]:
+            return
+    paths = {
+        session_id: [_clean_run_path(grid_dir, session_id, run) for run in range(config.clean_runs)]
+        for session_id in session_ids
+    }
+    trusted = all(
+        _same_setup(run_path, _clean_manifest(session_id, run, config), CLEAN_SETUP_FIELDS)
+        for session_id, run_paths in paths.items()
+        for run, run_path in enumerate(run_paths)
+    )
+    if not trusted:
+        print("noise floor not written: a clean run is missing or from another setup; rerun with --resume", flush=True)
         return
     try:
         session_floors = [
@@ -285,12 +432,8 @@ def _write_floor(config: SessionGridConfig, session_ids: list[str], grid_dir: Pa
     except EndpointError as error:
         print(f"noise floor not written: {type(error).__name__}: {error}; rerun with --resume", flush=True)
         return
-    write_json_atomic(path, {"sessions": session_ids, "clean_runs": config.clean_runs, "floor": _mean_floor(session_floors)})
-
-
-def _finished(directory: Path) -> bool:
-    path = directory / "cell.json"
-    return path.exists() and "error" not in json.loads(path.read_text())
+    floor = {"sessions": dict.fromkeys(session_ids, config.clean_runs), "floor": _mean_floor(session_floors)} | setup
+    write_json_atomic(_floor_path(grid_dir), floor)
 
 
 def run_grid(
@@ -310,41 +453,126 @@ def run_grid(
     grid = expand_cells(config)
     selected = grid if limit is None else spread_across_faults(grid)[:limit]
     print(f"running {len(selected)} of {len(grid)} cells", flush=True)
-    from mar.llm import OpenAICompatibleClient
-
     if llm is None:
         llm = OpenAICompatibleClient.from_config(config.model)
     if judge is None:
         judge = OpenAICompatibleClient.from_config(config.judge_model)
     grid_dir = runs_dir / config.name
     session_ids = list(dict.fromkeys(cell.session_id for cell in selected))
-    _run_clean_sessions(config, session_ids, grid_dir, resume, workers, llm)
-    _write_floor(config, session_ids, grid_dir, resume, judge)
+    clean_written = _run_clean_sessions(config, session_ids, grid_dir, resume, workers, llm)
+    _write_floor(config, session_ids, grid_dir, resume, clean_written, judge)
+    changed: list[str] = []
+    failed: list[str] = []
 
     def run_one(numbered: tuple[int, Cell]) -> Path:
         number, cell = numbered
         directory = grid_dir / cell.cell_id
-        if resume and _finished(directory):
-            print(f"[{number}/{len(selected)}] {cell.cell_id} skipped (done)", flush=True)
-            return directory
-        started = time.perf_counter()
-        run_cell(cell, config, llm, judge, runs_dir)
-        error = json.loads((directory / "cell.json").read_text()).get("error")
-        status = f"ERROR {error}" if error else "done"
-        print(f"[{number}/{len(selected)}] {cell.cell_id} {status} {time.perf_counter() - started:.0f}s", flush=True)
+        path = directory / "cell.json"
+        try:
+            if resume and path.exists():
+                if _same_setup(path, _cell_manifest(cell, config), CELL_SETUP_FIELDS):
+                    print(f"[{number}/{len(selected)}] {cell.cell_id} skipped (done)", flush=True)
+                    return directory
+                if "error" not in json.loads(path.read_text()):
+                    changed.append(cell.cell_id)
+            started = time.perf_counter()
+            run_cell(cell, config, llm, judge, runs_dir)
+            error = json.loads(path.read_text()).get("error")
+            status = f"ERROR {error}" if error else "done"
+            print(f"[{number}/{len(selected)}] {cell.cell_id} {status} {time.perf_counter() - started:.0f}s", flush=True)
+        except Exception as error:  # noqa: BLE001 -- even a failed write must not stop the other cells
+            failed.append(cell.cell_id)
+            print(f"[{number}/{len(selected)}] {cell.cell_id} FAILED {type(error).__name__}: {error}", flush=True)
         return directory
 
-    return run_jobs(list(enumerate(selected, 1)), run_one, workers)
+    directories = run_jobs(list(enumerate(selected, 1)), run_one, workers)
+    if changed:
+        print(f"{len(changed)} cells rerun because their setup changed", flush=True)
+    if failed:
+        print(f"{len(failed)} cells failed to run: {failed}", flush=True)
+    return directories
 
 
 def aggregate_cells(grid_dir: Path, out: Path) -> pd.DataFrame:
-    """Every cell.json under `grid_dir` as one parquet table, one row per (cell, policy)."""
+    """Every cell.json under `grid_dir` as one parquet table, one row per (cell, policy).
+
+    `escapes_net` is netted against floor.json only when it covers every session with rows and was computed
+    for the setup of every cell with rows; otherwise null.
+    """
     loaded = [json.loads(path.read_text()) for path in sorted(grid_dir.glob("*/cell.json"))]
-    frame = cell_rows(loaded, load_floor(grid_dir))
+    stored = _read_floor(grid_dir)
+    frame = cell_rows(loaded, stored["floor"] if stored else None)
+    uncovered = sorted(set(frame["session_id"]) - set(stored["sessions"] if stored else {})) if len(frame) else []
+    measured = [cell["manifest"] for cell in loaded if "error" not in cell and cell["fault_applied"]]
+    if uncovered:
+        print(f"warning: the noise floor does not cover sessions {uncovered}; escapes_net is null", flush=True)
+        frame = cell_rows(loaded, None)
+    elif stored is not None and not all(_floor_fits(stored, manifest) for manifest in measured):
+        print("warning: the noise floor was computed for another setup; escapes_net is null", flush=True)
+        frame = cell_rows(loaded, None)
     out.parent.mkdir(parents=True, exist_ok=True)
     frame.to_parquet(out, index=False)
     errored = sum("error" in cell for cell in loaded)
     unapplied = sum("error" not in cell and not cell["fault_applied"] for cell in loaded)
     applied = len(loaded) - errored - unapplied
     print(f"{len(loaded)} cells: applied {applied}, unapplied {unapplied}, errored {errored}; {len(frame)} rows to {out}")
+    return frame
+
+
+NOTICE_CONTROL_KINDS: tuple[StageKind, ...] = ("research", "planning", "notes")
+
+
+def _notice_control_key(state: SessionState, kind: StageKind) -> str | None:
+    """The stage of the last task of `kind` that ran without error and has inputs to name."""
+    for task_index in reversed(range(len(state.session.tasks))):
+        record = state.standing.get(stage_key(task_index, kind))
+        if record is not None and record.error is None and record.input_ids:
+            return record.key
+    return None
+
+
+def run_notice_control(
+    config_path: Path,
+    runs_dir: Path,
+    out: Path,
+    seed: int = 0,
+    workers: int = 4,
+    limit: int | None = None,
+    llm: LLMClient | None = None,
+    judge: LLMClient | None = None,
+) -> pd.DataFrame:
+    """The notice control on each session's first clean run of the grid, one stage per kind, as parquet.
+
+    `limit` keeps the first (session, kind) pairs. A session whose clean run is missing, from another
+    setup, or hit by an endpoint outage is skipped with a message. Not resumable: a rerun recomputes all.
+    """
+    config = load_session_grid(config_path)
+    grid_dir = runs_dir / config.name
+    pairs = [(session_id, kind) for session_id in load_sessions(config.sessions) for kind in NOTICE_CONTROL_KINDS]
+    pairs = pairs if limit is None else pairs[:limit]
+    kinds_by_session: dict[str, list[StageKind]] = {}
+    for session_id, kind in pairs:
+        kinds_by_session.setdefault(session_id, []).append(kind)
+    llm = llm or OpenAICompatibleClient.from_config(config.model)
+    judge = judge or OpenAICompatibleClient.from_config(config.judge_model)
+
+    def run_one(session_id: str) -> list[dict[str, Any]]:
+        path = _clean_run_path(grid_dir, session_id, 0)
+        if not _same_setup(path, _clean_manifest(session_id, 0, config), CLEAN_SETUP_FIELDS):
+            print(f"{session_id} skipped: its first clean run is missing or from another setup", flush=True)
+            return []
+        try:
+            clean = load_clean_state(path, config)
+            keys = [key for key in (_notice_control_key(clean, kind) for kind in kinds_by_session[session_id]) if key]
+            rows = [row for key in keys for row in notice_control(clean, key, llm, judge, seed)]
+        except (EndpointError, ValueError) as error:  # an outage, or a clean run whose replay did not match
+            print(f"{session_id} skipped: {type(error).__name__}: {error}", flush=True)
+            return []
+        print(f"{session_id} done: {', '.join(keys)}", flush=True)
+        return [{"session_id": session_id, "seed": seed} | row for row in rows]
+
+    rows = [row for session_rows in run_jobs(list(kinds_by_session), run_one, workers) for row in session_rows]
+    frame = pd.DataFrame(rows)
+    write_atomic(out, lambda temporary: frame.to_parquet(temporary, index=False))
+    print(f"wrote {len(frame)} rows to {out}", flush=True)
     return frame
