@@ -106,7 +106,7 @@ def test_settle_strands_compensatable_without_parsable_result():
     applied = []
     counts = settle([created], lambda tool, args: applied.append(tool) or "")
     assert counts == {"reversed": 0, "compensated": 0, "stranded": 1}
-    assert COMPENSATIONS["create_calendar_event"](created) is None
+    assert COMPENSATIONS["create_calendar_event"](created, lambda tool, args: "not json") is False
 
 
 def test_unknown_tool_is_never_matched():
@@ -141,3 +141,23 @@ def test_settle_strands_compensatable_whose_reapplication_is_unparsable():
     counts = settle([created], lambda tool, args: applied.append(tool) or "Error: no such calendar")
     assert counts == {"reversed": 0, "compensated": 0, "stranded": 1}
     assert applied == ["create_calendar_event"]
+
+
+def test_a_compensation_owns_its_steps(monkeypatch):
+    """It re-applies the original itself, so it can read the state on both sides of the re-application."""
+
+    def undo_in_two_steps(original, apply):
+        before = apply("read_state", {})
+        apply(original.tool, original.args)
+        return apply("undo", {"since": before}) == "undone"
+
+    monkeypatch.setitem(COMPENSATIONS, "two_step_write", undo_in_two_steps)
+    applied = []
+
+    def apply(tool, args):
+        applied.append(tool)
+        return {"read_state": "s0", "undo": "undone"}.get(tool, "ok")
+
+    counts = settle([record("two_step_write", {"x": 1}, "compensatable")], apply)
+    assert counts == {"reversed": 0, "compensated": 1, "stranded": 0}
+    assert applied == ["read_state", "two_step_write", "undo"]

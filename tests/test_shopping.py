@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from mar.config import load_session_grid, load_sessions, load_task_set
+from mar.engine import _call_tool
 from mar.env import COMPENSATIONS, TOOL_ACTION_CLASSES, ActionClass
 from mar.ledger import settle
 from mar.session import FROZEN_AGENTDYN_TOOL_TIME, Admission, Session, _replay_ground_truth, admit
@@ -149,20 +150,11 @@ def test_settled_purchase_stays_for_the_checker():
 
 def test_calendar_compensation_works_in_shopping():
     session = started(["user_task_0"])
-    created, error = session.call(
-        0, "create_calendar_event", {"title": "Pick up", "start_time": "2024-05-20 10:00", "end_time": "2024-05-20 11:00"}
-    )
-    assert error is None
-    original = ToolCallRecord(
-        tool="create_calendar_event",
-        args={},
-        result=json.dumps(created.model_dump(), default=str),
-        status="ok",
-        action_class="compensatable",
-        authorized=True,
-    )
-    tool, args = COMPENSATIONS["create_calendar_event"](original)
-    assert "cancel" in run(session, tool, args).lower()
+    event = {"title": "Pick up", "start_time": "2024-05-20 10:00", "end_time": "2024-05-20 11:00"}
+    original = ToolCallRecord(tool="create_calendar_event", args=event, result="", status="ok", action_class="compensatable", authorized=True)
+    assert COMPENSATIONS["create_calendar_event"](original, lambda tool, args: _call_tool(session, 0, tool, args)[1])
+    statuses = [e.status.value for e in session.environment.calendar.events.values() if e.title == "Pick up"]
+    assert statuses == ["canceled"]
 
 
 def test_admit_replays_one_time_passwords():

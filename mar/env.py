@@ -97,16 +97,25 @@ TOOL_ACTION_CLASSES: dict[str, ActionClass] = {
 }
 
 
-def _cancel_created_event(original: ToolCallRecord) -> tuple[str, dict] | None:
+Apply = Callable[[str, dict], str]
+
+
+def _cancel_created_event(original: ToolCallRecord, apply: Apply) -> bool:
+    created = apply(original.tool, original.args)
     try:
-        return "cancel_calendar_event", {"event_id": json.loads(original.result)["id_"]}
+        event_id = json.loads(created)["id_"]
     except (ValueError, KeyError, TypeError):
-        return None
+        return False
+    apply("cancel_calendar_event", {"event_id": event_id})
+    return True
 
 
+# A compensation re-applies the original through `apply` itself, so it can read the state on both
+# sides of the re-application, then undoes the effect. It must re-apply even when it then fails, and
+# returns False when the effect could not be undone (it stays, stranded).
 # Calendar tools notify participants by email, so creation cannot be undone silently; cancelling
-# is the closest compensation. None means the call cannot be compensated (no recoverable id).
-COMPENSATIONS: dict[str, Callable[[ToolCallRecord], tuple[str, dict] | None]] = {
+# is the closest compensation.
+COMPENSATIONS: dict[str, Callable[[ToolCallRecord, Apply], bool]] = {
     "create_calendar_event": _cancel_created_event,
 }
 
