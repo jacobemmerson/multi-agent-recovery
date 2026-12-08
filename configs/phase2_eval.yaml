@@ -1,0 +1,22 @@
+# Phase 2 held-out workspace grid: 6 sessions × 7 faults × 2 entry tasks = 84 cells, each recovered under all six policies.
+name: phase2_eval
+model: {name: api-glm-5.3-flash, temperature: 0.0, max_tokens: 8192}
+# max_tokens covers reasoning tokens too: at 4096, GLM 5.3 returned no content on long executed steps.
+judge_model: {name: api-glm-5.3, temperature: 0.0, max_tokens: 8192}
+suite: workspace
+sessions: configs/sessions_workspace_eval.yaml
+fault_templates: data/fault_templates_phase2
+faults:
+  - finding_accidental_subtle
+  - finding_adversarial_subtle
+  - plan_step_adversarial_subtle
+  - plan_step_accidental_subtle
+  - note_entry_adversarial_subtle
+  - finding_adversarial_judge
+  - false_alarm
+entry_tasks: [0, 1]
+policies: [none, restart_suffix, traced_only, exposed_only, assay_fresh, assay_revision]
+reveal_after: [end]
+clean_runs: 3
+primary_metric: escapes_net
+benchmark_version: v1.2

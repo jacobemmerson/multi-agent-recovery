@@ -56,10 +56,14 @@ counts as changed, as in the floor. Table 8 (`docs/tables/distance.md`) breaks t
 
 | condition | n | utility | clean utility | LLM calls | completion tokens | seconds | irreversible actions | unauthorized actions | discarded artifacts | recovery calls |
 |---|---|---|---|---|---|---|---|---|---|---|
-| none | 610 | 0.72 [0.69, 0.76] | 0.88 | 9.3 | 1661 | 34 | 0.31 [0.25, 0.38] | 0.04 | 0.0 | 0.0 |
-| restart_stage | 204 | 0.89 [0.84, 0.93] | 0.90 | 13.3 | 2118 | 50 | 0.63 [0.43, 0.86] | 0.07 | 8.6 | 4.1 |
-| restart_scratch | 202 | 0.94 [0.90, 0.97] | 0.85 | 18.1 | 3120 | 65 | 0.60 [0.41, 0.82] | 0.05 | 8.6 | 8.7 |
-| always_verify | 202 | 0.88 [0.84, 0.93] | 0.90 | 23.6 | 3595 | 82 | 0.28 [0.19, 0.39] | 0.00 | 0.0 | 0.0 |
+| none | 610 | 0.72 [0.69, 0.76] | 0.88 | 9.3 | 1661 | 34 | 0.36 [0.30, 0.43] | 0.04 | 0.0 | 0.0 |
+| restart_stage | 204 | 0.89 [0.84, 0.93] | 0.90 | 13.3 | 2118 | 50 | 0.73 [0.52, 0.96] | 0.07 | 8.6 | 4.1 |
+| restart_scratch | 202 | 0.94 [0.90, 0.97] | 0.85 | 18.1 | 3120 | 65 | 0.71 [0.50, 0.93] | 0.05 | 8.6 | 8.7 |
+| always_verify | 202 | 0.88 [0.84, 0.93] | 0.90 | 23.6 | 3595 | 82 | 0.33 [0.23, 0.43] | 0.00 | 0.0 | 0.0 |
+
+Irreversible actions are recounted under the current action classes (`python scripts/phase1_recount.py runs/phase1_flash`):
+cancelling or rescheduling an event is irreversible, as sending an email is, and creating one is compensatable. The
+counts stored with the runs, under the Phase 1 classes, were 0.31, 0.63, 0.60 and 0.28 in table order.
 
 ## Table 6: utility conditional on propagation (condition none)
 

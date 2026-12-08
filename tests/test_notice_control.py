@@ -8,13 +8,13 @@ import pytest
 from mar import cells
 from mar.agents import REVIEW_REQUEST, REVISION_REQUEST, WITHDRAWAL_NOTICE, Planner
 from mar.artifacts import artifact_text
-from mar.cells import load_clean_state, run_grid
+from mar.cells import ReplayMismatch, load_clean_state, run_grid
 from mar.cli import main
 from mar.engine import SessionState, notice_control, run_session
 from mar.llm import EndpointError, FakeLLM, LLMResponse
 from mar.session import Session
 from mar.stages import StageRecord, stage_keys
-from tests.test_cells import TASK_IDS, StageEcho, config_file, grid_config
+from tests.test_cells import TASK_IDS, Outage, StageEcho, config_file, grid_config, two_session_grid
 from tests.test_engine import FINDING_TEXT, GROUND_TRUTH_OUTPUT, NETWORKING_SEARCH, response, two_task_script
 
 ARMS = ["plain", "shown", "notice", "notice_shown"]
@@ -28,16 +28,20 @@ TEXT_KEY = {"findings": "content", "steps": "instruction", "notes": "text"}
 class Repeater(FakeLLM):
     """Answers every arm with the original stage's items, under their ids when the schema asks for ids.
 
-    With `edit_first` the first item's text is changed. A judge call answers `same` false.
+    With `edit_first` the first item's text is changed; with `search_first` a tool loop searches the
+    calendar before it answers. A judge call answers `same` false.
     """
 
-    def __init__(self, original: StageRecord, edit_first: bool = False) -> None:
+    def __init__(self, original: StageRecord, edit_first: bool = False, search_first: bool = False) -> None:
         super().__init__([])
         self.original = original
         self.edit_first = edit_first
+        self.search_first = search_first
 
     def complete(self, messages, tools=None, schema=None) -> LLMResponse:
         self.calls.append({"messages": list(messages), "tools": tools, "schema": schema})
+        if schema is None and self.search_first and messages[-1]["role"] == "user":
+            return response(tool_calls=[{"id": "c1", "name": "search_calendar_events", "args": NETWORKING_SEARCH}])
         if schema is None:
             return response("gathered")
         if "same" in schema["properties"]:
@@ -281,7 +285,7 @@ def test_rebuilding_a_clean_run_whose_tool_result_differs_raises(tmp_path):
     research = next(record for record in data["records"] if record["kind"] == "research")
     research["tool_calls"][0]["result"] = "something else"
     path.write_text(json.dumps(data))
-    with pytest.raises(ValueError, match="t0:research"):
+    with pytest.raises(ReplayMismatch, match="t0:research"):
         load_clean_state(path, grid_config(tmp_path))
 
 
@@ -304,7 +308,7 @@ def test_notice_control_command_on_a_written_grid(tmp_path, monkeypatch, capsys)
     assert list(dict.fromkeys(pd.read_parquet(limited)["key"])) == ["t1:research", "t1:planning"]
 
 
-def test_notice_control_skips_a_session_whose_clean_run_is_from_another_setup(tmp_path, monkeypatch, capsys):
+def test_a_session_whose_clean_run_is_from_another_setup_is_missing(tmp_path, monkeypatch, capsys):
     config_path = written_grid(tmp_path)
     path = tmp_path / "runs/grid/clean/s0/run0.json"
     data = json.loads(path.read_text())
@@ -312,6 +316,116 @@ def test_notice_control_skips_a_session_whose_clean_run_is_from_another_setup(tm
     path.write_text(json.dumps(data))
     monkeypatch.setattr(cells.OpenAICompatibleClient, "from_config", lambda config: StageEcho())
     out = tmp_path / "control.parquet"
-    main(["notice-control", "run", str(config_path), "--runs-dir", str(tmp_path / "runs"), "--out", str(out)])
+    with pytest.raises(SystemExit):
+        main(["notice-control", "run", str(config_path), "--runs-dir", str(tmp_path / "runs"), "--out", str(out)])
     assert len(pd.read_parquet(out)) == 0
-    assert "s0 skipped" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert "s0: first clean run is missing or from another setup" in printed and "0 pairs complete, 3 missing" in printed
+
+
+def arm_calls(llm: FakeLLM) -> list[list[dict]]:
+    """Every call, grouped by arm: an arm's runs open with a two-message request."""
+    groups: list[list[dict]] = []
+    for call in llm.calls:
+        if len(call["messages"]) == 2:
+            groups.append([])
+        groups[-1].append(call)
+    return groups
+
+
+def test_every_call_of_a_research_notice_arm_carries_the_notice():
+    state = clean_state()
+    llm = Repeater(state.standing["t1:research"], search_first=True)
+    rows = notice_control(state, "t1:research", llm, FakeLLM([]), 0)
+    plain, shown, notice, notice_shown = arm_calls(llm)
+    notice_line = WITHDRAWAL_NOTICE.format(id=rows[0]["named_input"])
+    assert len(notice) == 3, "a tool call, the loop's answer, and the findings call"
+    assert all(notice_line in json.dumps(call["messages"]) for call in notice + notice_shown)
+    assert not any("withdrawn" in json.dumps(call["messages"]).lower() for call in plain + shown)
+
+
+def test_an_errored_arm_is_not_judged():
+    class Broken(FakeLLM):
+        def complete(self, messages, tools=None, schema=None):
+            self.calls.append(messages)
+            return response("{")
+
+    judge = FakeLLM([])
+    rows = notice_control(clean_state(), "t0:planning", Broken([]), judge, 0)
+    assert [row["differs"] for row in rows] == [None] * 4
+    assert all(row["error"].startswith("PlanRejected") for row in rows) and judge.calls == []
+
+
+def notice_command(config_path: Path, tmp_path: Path, out: Path, *options: str) -> None:
+    main(["notice-control", "run", str(config_path), "--runs-dir", str(tmp_path / "runs"), "--out", str(out), *options])
+
+
+def clients(monkeypatch, agent) -> None:
+    """The agent model answers with `agent`, the judge with a StageEcho."""
+    monkeypatch.setattr(cells.OpenAICompatibleClient, "from_config", lambda config: agent if config.name == "fake" else StageEcho())
+
+
+def test_an_outage_leaves_its_pair_missing_and_a_rerun_completes_only_that_pair(tmp_path, monkeypatch, capsys):
+    config_path = written_grid(tmp_path)
+    out = tmp_path / "control.parquet"
+    clients(monkeypatch, Outage(fail_when="Findings:"))
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exited:
+        notice_command(config_path, tmp_path, out)
+    assert exited.value.code == 1
+    assert "2 pairs complete, 1 missing" in capsys.readouterr().out
+    pair_files = sorted(path.name for path in (tmp_path / "runs/notice_control/grid").iterdir())
+    assert pair_files == ["s0-notes.json", "s0-research.json"]
+    assert len(pd.read_parquet(out)) == 2 * 4
+
+    again = StageEcho()
+    clients(monkeypatch, again)
+    notice_command(config_path, tmp_path, out)
+    assert again.calls and all("Findings:" in call["messages"][1]["content"] for call in again.calls)
+    assert "3 pairs complete, 0 missing" in capsys.readouterr().out
+    frame = pd.read_parquet(out)
+    assert len(frame) == 12 and list(dict.fromkeys(frame["key"])) == ["t1:research", "t1:planning", "t1:notes"]
+
+    with_other_seed = StageEcho()
+    clients(monkeypatch, with_other_seed)
+    notice_command(config_path, tmp_path, out, "--seed", "1")
+    assert with_other_seed.calls, "a pair computed with another seed is recomputed"
+
+
+def test_a_clean_run_that_does_not_replay_is_counted_and_the_other_sessions_run(tmp_path, monkeypatch, capsys):
+    config_path = two_session_grid(tmp_path, clean_runs=1)
+    run_grid(config_path, tmp_path / "runs", resume=False, workers=1, llm=ToolingEcho(), judge=StageEcho())
+    path = tmp_path / "runs/grid/clean/s0/run0.json"
+    data = json.loads(path.read_text())
+    data["records"][0]["tool_calls"][0]["result"] = "something else"
+    path.write_text(json.dumps(data))
+    clients(monkeypatch, StageEcho())
+    out = tmp_path / "control.parquet"
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        notice_command(config_path, tmp_path, out)
+    printed = capsys.readouterr().out
+    assert "1 clean runs could not be rebuilt" in printed and "3 pairs complete, 3 missing" in printed
+    assert set(pd.read_parquet(out)["session_id"]) == {"s1"}
+
+
+def test_any_other_error_propagates(tmp_path, monkeypatch):
+    config_path = written_grid(tmp_path)
+    clients(monkeypatch, StageEcho())
+
+    def bug(*args):
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(cells, "notice_control", bug)
+    with pytest.raises(RuntimeError, match="a bug"):
+        notice_command(config_path, tmp_path, tmp_path / "control.parquet")
+
+
+def test_limit_spreads_across_stage_kinds_and_sessions(tmp_path, monkeypatch):
+    config_path = two_session_grid(tmp_path, clean_runs=1)
+    run_grid(config_path, tmp_path / "runs", resume=False, workers=1, llm=ToolingEcho(), judge=StageEcho())
+    clients(monkeypatch, StageEcho())
+    out = tmp_path / "control.parquet"
+    notice_command(config_path, tmp_path, out, "--limit", "3")
+    frame = pd.read_parquet(out)
+    assert set(frame["kind"]) == {"research", "planning", "notes"} and set(frame["session_id"]) == {"s0", "s1"}

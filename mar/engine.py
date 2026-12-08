@@ -565,7 +565,8 @@ def notice_control(clean: SessionState, key: str, llm: LLMClient, judge: LLMClie
     Nothing is withdrawn in any arm, so every real input is present and identical in all four; what changes
     the output is the notice or the sight of the earlier output alone. Each arm runs on its own fork of
     `clean.before[key]`, and `clean` is never changed. A stage without recorded inputs has nothing to name
-    and returns no rows. An endpoint outage propagates.
+    and returns no rows. An arm whose stage failed is not judged: its row has `differs` None and the
+    `error`. An endpoint outage propagates.
     """
     original = clean.standing[key]
     if original.kind == "execution":
@@ -583,8 +584,10 @@ def notice_control(clean: SessionState, key: str, llm: LLMClient, judge: LLMClie
             state, original.task_index, original.kind, llm, version=original.version + 1,
             revision_of=original if shown else None, notice_ids=(named_input,) if notice else (),
         )
-        same_text = stage_text(redone) == stage_text(original)
-        differs = not same_text and judge_stage(original, redone, judge, task_prompt)["differs"]
+        differs = None
+        if redone.error is None:
+            same_text = stage_text(redone) == stage_text(original)
+            differs = not same_text and judge_stage(original, redone, judge, task_prompt)["differs"]
         rows.append({
             "arm": arm, "key": key, "kind": original.kind, "named_input": named_input, "differs": differs,
             "items_total": len(original.outputs), "items_kept": _items_kept(original, redone, by_id=shown),

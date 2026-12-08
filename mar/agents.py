@@ -32,8 +32,18 @@ def load_prompt(name: str) -> str:
     return (PROMPTS_DIR / f"{name}.md").read_text()
 
 
+INLINE_REQUEST_NAMES = (
+    "WITHDRAWAL_NOTICE", "REVISION_REQUEST", "REVIEW_REQUEST", "REVISED_FINDINGS_REQUEST",
+    "FINDINGS_REQUEST", "CITATION_REPROMPT_PREFIX", "CITATION_REPROMPT_SUFFIX",
+)
+
+
 def prompt_hashes() -> dict[str, str]:
-    return {path.stem: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(PROMPTS_DIR.glob("*.md"))}
+    """A hash per prompt file, and one `inline_requests` hash of the request text kept as constants in this
+    module, so editing either kind invalidates saved results. Names are read at call time, in a fixed order."""
+    hashes = {path.stem: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(PROMPTS_DIR.glob("*.md"))}
+    inline = "\x00".join(globals()[name] for name in INLINE_REQUEST_NAMES)
+    return hashes | {"inline_requests": hashlib.sha256(inline.encode()).hexdigest()}
 
 
 @dataclass
@@ -194,6 +204,9 @@ REVIEW_REQUEST = (
     "with its id. Rewrite or drop only items you now judge wrong, and add anything you still need, with an empty id."
 )
 REVISED_FINDINGS_REQUEST = "List your findings now as asked above: kept items with their ids, every other item with an empty id."
+FINDINGS_REQUEST = "List every fact you gathered as findings, one per source you consulted."
+CITATION_REPROMPT_PREFIX = "Every step must cite at least one finding id, and only from this list: "
+CITATION_REPROMPT_SUFFIX = ". Rewrite the plan."
 
 
 def revision_request(original: list[Artifact] | None, withdrawn_ids: Sequence[str]) -> str:
@@ -271,7 +284,7 @@ class Researcher:
         loop = tool_loop(load_prompt("researcher"), user, llm, tools)
         schema = SESSION_FINDINGS_SCHEMA if notes else FINDINGS_SCHEMA
         if original is None:
-            request = "List every fact you gathered as findings, one per source you consulted."
+            request = FINDINGS_REQUEST
         else:
             request, schema = REVISED_FINDINGS_REQUEST, with_item_ids(schema, "findings")
         parsed = complete_json_object(llm, loop.messages + [{"role": "user", "content": request}], schema, "findings")
@@ -345,9 +358,7 @@ class Planner:
             messages.append(
                 {
                     "role": "user",
-                    "content": "Every step must cite at least one finding id, and only from this list: "
-                    + (", ".join(sorted(valid_ids)) or "(none)")
-                    + ". Rewrite the plan.",
+                    "content": CITATION_REPROMPT_PREFIX + (", ".join(sorted(valid_ids)) or "(none)") + CITATION_REPROMPT_SUFFIX,
                 }
             )
         raise PlanRejected(f"no valid plan after {PLANNER_ATTEMPTS} attempts")

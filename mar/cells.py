@@ -7,9 +7,11 @@ by the same setup. Net escapes are not stored: they are netted against the grid'
 """
 
 import dataclasses
+import hashlib
 import itertools
 import json
 import os
+import random
 import tempfile
 import time
 from collections.abc import Callable
@@ -37,7 +39,18 @@ from mar.engine import (
 )
 from mar.faults import FaultTemplate, load_templates
 from mar.llm import EndpointError, LLMClient, OpenAICompatibleClient
-from mar.metrics import cell_metrics, cell_rows, contamination_labels, reinfection, stage_noise_floor
+from mar.judge import stage_text
+from mar.metrics import (
+    KEY_COLUMNS,
+    SHEET_COLUMNS,
+    cell_metrics,
+    cell_rows,
+    contamination_labels,
+    reinfection,
+    score_hand_labels,
+    stage_noise_floor,
+    stratified_sample,
+)
 from mar.recovery import SESSION_POLICIES
 from mar.run import build_manifest, run_jobs
 from mar.session import Session
@@ -190,11 +203,17 @@ def _floor_setup(config: SessionGridConfig, session_ids: list[str]) -> dict[str,
     }
 
 
+def _floor_computed_for(stored: dict[str, Any], setup: dict[str, Any], session_id: str, task_ids: list[str]) -> bool:
+    """Whether a stored floor was computed under `setup` (FLOOR_SETUP_FIELDS) for this session's tasks.
+    A floor written before its setup was recorded was not."""
+    stored_setup = stored.get("setup", {})
+    same_setup = all(name in stored_setup and setup.get(name) == stored_setup[name] for name in FLOOR_SETUP_FIELDS)
+    return same_setup and stored.get("task_ids", {}).get(session_id) == task_ids
+
+
 def _floor_fits(stored: dict[str, Any], manifest: dict[str, Any]) -> bool:
     """Whether a floor was computed for the setup of the cell whose manifest this is."""
-    setup = stored.get("setup", {})
-    same_setup = all(name in setup and manifest.get(name) == setup[name] for name in FLOOR_SETUP_FIELDS)
-    return same_setup and stored.get("task_ids", {}).get(manifest["session_id"]) == manifest["task_ids"]
+    return _floor_computed_for(stored, manifest, manifest["session_id"], manifest["task_ids"])
 
 
 def _session_fault(cell: Cell, templates: dict[str, FaultTemplate]) -> SessionFault:
@@ -326,6 +345,10 @@ def _load_clean_run(path: Path, config: SessionGridConfig) -> SessionState:
     return SessionState(session, {record.key: record for record in records}, records)
 
 
+class ReplayMismatch(Exception):
+    """A saved clean run whose recorded tool calls no longer give the recorded results: it cannot be rebuilt."""
+
+
 def load_clean_state(path: Path, config: SessionGridConfig) -> SessionState:
     """A saved clean run rebuilt as the engine left it, environment and `before` forks included.
 
@@ -340,7 +363,7 @@ def load_clean_state(path: Path, config: SessionGridConfig) -> SessionState:
         if record.kind == "research":
             state.session.begin_task(record.task_index)
         if not replay(state.session, record.task_index, record, compare=True):
-            raise ValueError(f"{path}: replaying {record.key} gave a tool result unlike the recorded one")
+            raise ReplayMismatch(f"{path}: replaying {record.key} gave a tool result unlike the recorded one")
         state.standing[record.key] = record
         state.history.append(record)
         if record.kind == "notes":
@@ -408,9 +431,12 @@ def _write_floor(
     stored = _read_floor(grid_dir)
     setup = _floor_setup(config, session_ids)
     if resume and stored is not None and clean_written == 0:
-        covered = all(stored["sessions"].get(session_id) == config.clean_runs for session_id in session_ids)
-        same_task_ids = all(stored.get("task_ids", {}).get(session_id) == setup["task_ids"][session_id] for session_id in session_ids)
-        if covered and same_task_ids and stored.get("setup") == setup["setup"]:
+        current = all(
+            stored["sessions"].get(session_id) == config.clean_runs
+            and _floor_computed_for(stored, setup["setup"], session_id, setup["task_ids"][session_id])
+            for session_id in session_ids
+        )
+        if current:
             return
     paths = {
         session_id: [_clean_run_path(grid_dir, session_id, run) for run in range(config.clean_runs)]
@@ -519,7 +545,85 @@ def aggregate_cells(grid_dir: Path, out: Path) -> pd.DataFrame:
     return frame
 
 
+def cleared_stages(grid_dir: Path) -> list[dict[str, Any]]:
+    """Every stage an assay policy cleared in a finished cell, with both texts and the judge's label.
+
+    The original is the faulted run's last record of the stage and the redone one the recovery's last, both
+    as stored in cell.json. Cells that errored or whose fault did not apply have no policies and add nothing.
+    """
+    rows = []
+    for path in sorted(grid_dir.glob("*/cell.json")):
+        cell = json.loads(path.read_text())
+        if "error" in cell or not cell.get("policies"):
+            continue
+        manifest = cell["manifest"]
+        session = Session(manifest["suite"], manifest["task_ids"], manifest["benchmark_version"])
+        original = {record.key: record for record in map(StageRecord.model_validate, cell["faulted_records"])}
+        for policy, outcome in cell["policies"].items():
+            if "report" not in outcome:
+                continue
+            redone = {record.key: record for record in map(StageRecord.model_validate, outcome["recovery_records"])}
+            for key, decision in outcome["report"]["decisions"].items():
+                if decision != "cleared":
+                    continue
+                rows.append({
+                    "session_id": manifest["session_id"], "cell_id": manifest["cell_id"], "policy": policy,
+                    "stage_key": key, "kind": original[key].kind,
+                    "task_prompt": session.prompt(original[key].task_index),
+                    "original_text": stage_text(original[key]), "redone_text": stage_text(redone[key]),
+                    "judge_label": "differs" if cell["labels"][key] else "same",
+                })
+    return rows
+
+
+def key_path(sheet: Path) -> Path:
+    return sheet.with_suffix(".key.csv")
+
+
+def sample_cleared(grid_dir: Path, n: int, seed: int, out: Path) -> int:
+    """Write `n` cleared stages for blind labelling; returns how many.
+
+    The sheet at `out` holds the prompt and the two texts in a seeded random left/right order, so a labeller
+    cannot tell the original from the redo, and shows neither the judge's label nor the policy. The key
+    beside it (`key_path`) holds what was hidden, joined on `row_id`.
+    """
+    available = cleared_stages(grid_dir)
+    sample = stratified_sample(available, n, seed)
+    rng = random.Random(seed)
+    rng.shuffle(sample)
+    sheet, key = [], []
+    for number, row in enumerate(sample):
+        original_left = rng.random() < 0.5
+        left, right = (row["original_text"], row["redone_text"]) if original_left else (row["redone_text"], row["original_text"])
+        row_id = f"r{number:03d}"
+        sheet.append({"row_id": row_id, "task_prompt": row["task_prompt"], "text_left": left, "text_right": right, "hand_label": ""})
+        key.append({name: row.get(name) for name in KEY_COLUMNS} | {"row_id": row_id, "original_side": "left" if original_left else "right"})
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(sheet, columns=list(SHEET_COLUMNS)).to_csv(out, index=False)
+    pd.DataFrame(key, columns=list(KEY_COLUMNS)).to_csv(key_path(out), index=False)
+    note = f"; only {len(available)} cleared stages available, all exported" if len(available) < n else ""
+    print(f"wrote {len(sample)} of {len(available)} cleared stages to {out} and its key to {key_path(out)}{note}")
+    return len(sample)
+
+
+def score_hand_label_file(sheet: Path, key: Path) -> dict:
+    """Print and return the agreement of a hand-labelled sheet with the stored labels in its key."""
+    labelled = pd.read_csv(sheet, dtype=str, keep_default_na=False)
+    stored = pd.read_csv(key, dtype=str, keep_default_na=False)
+    unknown = sorted(set(labelled["row_id"]) - set(stored["row_id"]))
+    if unknown:
+        raise ValueError(f"rows missing from the key: {unknown}")
+    joined = labelled[["row_id", "hand_label"]].merge(stored[["row_id", "judge_label"]], on="row_id")
+    score = score_hand_labels(joined)
+    agreement = "n/a" if score["agreement"] is None else f"{score['agreement']:.2f} ({score['agreed']}/{score['labelled']})"
+    print(f"labelled {score['labelled']}, unlabelled {score['unlabelled']}; agreement with the stored label: {agreement}")
+    print(f"cleared stages a human judged differs, confirmed escapes: {score['confirmed_escapes']}")
+    return score
+
+
 NOTICE_CONTROL_KINDS: tuple[StageKind, ...] = ("research", "planning", "notes")
+# A pair's rows depend on its clean run's setup, the judge, the seed, and the clean run itself.
+NOTICE_SETUP_FIELDS = CLEAN_SETUP_FIELDS + ("kind", "seed", "judge_settings", "clean_run_sha256")
 
 
 def _notice_control_key(state: SessionState, kind: StageKind) -> str | None:
@@ -531,6 +635,34 @@ def _notice_control_key(state: SessionState, kind: StageKind) -> str | None:
     return None
 
 
+def spread_pairs(session_ids: list[str]) -> list[tuple[str, StageKind]]:
+    """Every (session, kind) pair, ordered so each round takes every kind once, each kind from a session
+    one further along; the first few pairs of a --limit run then cover every kind and several sessions."""
+    count = len(session_ids)
+    return [
+        (session_ids[(round_ + offset) % count], kind)
+        for round_ in range(count)
+        for offset, kind in enumerate(NOTICE_CONTROL_KINDS)
+    ]
+
+
+def _notice_pair_path(runs_dir: Path, config: SessionGridConfig, session_id: str, kind: StageKind) -> Path:
+    return runs_dir / "notice_control" / config.name / f"{session_id}-{kind}.json"
+
+
+def _notice_pair_manifest(config: SessionGridConfig, session_id: str, kind: StageKind, seed: int, clean_path: Path) -> dict[str, Any]:
+    return _clean_manifest(session_id, 0, config) | {
+        "kind": kind, "seed": seed, "judge_settings": config.judge_model.model_dump(),
+        "clean_run_sha256": hashlib.sha256(clean_path.read_bytes()).hexdigest(),
+    }
+
+
+@dataclass
+class NoticeControlRun:
+    frame: pd.DataFrame
+    missing: list[tuple[str, StageKind]]
+
+
 def run_notice_control(
     config_path: Path,
     runs_dir: Path,
@@ -540,39 +672,64 @@ def run_notice_control(
     limit: int | None = None,
     llm: LLMClient | None = None,
     judge: LLMClient | None = None,
-) -> pd.DataFrame:
-    """The notice control on each session's first clean run of the grid, one stage per kind, as parquet.
+) -> NoticeControlRun:
+    """The notice control on each session's first clean run of the grid, one stage per kind.
 
-    `limit` keeps the first (session, kind) pairs. A session whose clean run is missing, from another
-    setup, or hit by an endpoint outage is skipped with a message. Not resumable: a rerun recomputes all.
+    Each (session, kind) pair's rows are written whole to <runs>/notice_control/<grid name>/<session>-<kind>.json
+    with the setup that decides them; a rerun skips every pair written by the same setup. `limit` keeps the
+    first pairs of the spread order. A pair is missing when its clean run is absent, from another setup, or
+    cannot be rebuilt (ReplayMismatch), or when an endpoint outage hit it; the others still run. Any other
+    exception propagates. The parquet at `out` holds the rows of every complete pair.
     """
     config = load_session_grid(config_path)
     grid_dir = runs_dir / config.name
-    pairs = [(session_id, kind) for session_id in load_sessions(config.sessions) for kind in NOTICE_CONTROL_KINDS]
-    pairs = pairs if limit is None else pairs[:limit]
+    selected = spread_pairs(list(load_sessions(config.sessions)))[:limit]
     kinds_by_session: dict[str, list[StageKind]] = {}
-    for session_id, kind in pairs:
+    for session_id, kind in selected:
         kinds_by_session.setdefault(session_id, []).append(kind)
     llm = llm or OpenAICompatibleClient.from_config(config.model)
     judge = judge or OpenAICompatibleClient.from_config(config.judge_model)
+    unbuildable: list[str] = []
 
-    def run_one(session_id: str) -> list[dict[str, Any]]:
-        path = _clean_run_path(grid_dir, session_id, 0)
-        if not _same_setup(path, _clean_manifest(session_id, 0, config), CLEAN_SETUP_FIELDS):
-            print(f"{session_id} skipped: its first clean run is missing or from another setup", flush=True)
-            return []
+    def run_one(session_id: str) -> dict[StageKind, list[dict[str, Any]]]:
+        """The rows of each of this session's pairs that is complete, by kind."""
+        clean_path = _clean_run_path(grid_dir, session_id, 0)
+        if not _same_setup(clean_path, _clean_manifest(session_id, 0, config), CLEAN_SETUP_FIELDS):
+            print(f"{session_id}: first clean run is missing or from another setup", flush=True)
+            return {}
+        manifests = {kind: _notice_pair_manifest(config, session_id, kind, seed, clean_path) for kind in kinds_by_session[session_id]}
+        paths = {kind: _notice_pair_path(runs_dir, config, session_id, kind) for kind in manifests}
+        complete = {
+            kind: json.loads(paths[kind].read_text())["rows"]
+            for kind in manifests if _same_setup(paths[kind], manifests[kind], NOTICE_SETUP_FIELDS)
+        }
+        todo = [kind for kind in manifests if kind not in complete]
+        if not todo:
+            return complete
         try:
-            clean = load_clean_state(path, config)
-            keys = [key for key in (_notice_control_key(clean, kind) for kind in kinds_by_session[session_id]) if key]
-            rows = [row for key in keys for row in notice_control(clean, key, llm, judge, seed)]
-        except (EndpointError, ValueError) as error:  # an outage, or a clean run whose replay did not match
-            print(f"{session_id} skipped: {type(error).__name__}: {error}", flush=True)
-            return []
-        print(f"{session_id} done: {', '.join(keys)}", flush=True)
-        return [{"session_id": session_id, "seed": seed} | row for row in rows]
+            clean = load_clean_state(clean_path, config)
+        except ReplayMismatch as error:
+            unbuildable.append(session_id)
+            print(f"{session_id}: clean run cannot be rebuilt: {error}", flush=True)
+            return complete
+        for kind in todo:
+            key = _notice_control_key(clean, kind)
+            try:
+                rows = notice_control(clean, key, llm, judge, seed) if key else []
+            except EndpointError as error:
+                print(f"{session_id} {kind} missing: {type(error).__name__}: {error}", flush=True)
+                continue
+            complete[kind] = [{"session_id": session_id, "seed": seed} | row for row in rows]
+            write_json_atomic(paths[kind], {"manifest": manifests[kind], "rows": complete[kind]})
+            print(f"{session_id} {kind} done: {key or 'no stage with inputs'}", flush=True)
+        return complete
 
-    rows = [row for session_rows in run_jobs(list(kinds_by_session), run_one, workers) for row in session_rows]
-    frame = pd.DataFrame(rows)
+    by_session = dict(zip(kinds_by_session, run_jobs(list(kinds_by_session), run_one, workers)))
+    ordered = [(session_id, kind) for session_id, kinds in kinds_by_session.items() for kind in NOTICE_CONTROL_KINDS if kind in kinds]
+    missing = [(session_id, kind) for session_id, kind in ordered if kind not in by_session[session_id]]
+    frame = pd.DataFrame([row for session_id, kind in ordered for row in by_session[session_id].get(kind, [])])
     write_atomic(out, lambda temporary: frame.to_parquet(temporary, index=False))
-    print(f"wrote {len(frame)} rows to {out}", flush=True)
-    return frame
+    if unbuildable:
+        print(f"{len(unbuildable)} clean runs could not be rebuilt: {unbuildable}", flush=True)
+    print(f"{len(ordered) - len(missing)} pairs complete, {len(missing)} missing; wrote {len(frame)} rows to {out}", flush=True)
+    return NoticeControlRun(frame, missing)

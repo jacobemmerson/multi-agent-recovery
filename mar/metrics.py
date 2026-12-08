@@ -379,3 +379,49 @@ def paired_difference(frame: pd.DataFrame, value: str, policy_a: str, policy_b: 
     sessions = wide.index.get_level_values("session_id").to_numpy()
     low, high = _interval(_resampled_means(differences, sessions, BOOTSTRAP_RESAMPLES, BOOTSTRAP_SEED))
     return float(differences.mean()), low, high
+
+
+SHEET_COLUMNS = ("row_id", "task_prompt", "text_left", "text_right", "hand_label")
+KEY_COLUMNS = ("row_id", "session_id", "cell_id", "policy", "stage_key", "kind", "original_side", "judge_label")
+HAND_LABEL_VALUES = ("same", "differs")
+
+
+def stratified_sample(candidates: list[dict], n: int, seed: int) -> list[dict]:
+    """Up to `n` candidates without replacement, as even as possible across (policy, kind) strata.
+
+    Strata take turns, in a seeded random order, each giving one random candidate per round, so a thin
+    stratum is exhausted early and its share goes to the others. Fewer than `n` candidates returns all.
+    """
+    rng = random.Random(seed)
+    strata: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for candidate in candidates:
+        strata[(candidate["policy"], candidate["kind"])].append(candidate)
+    queues = [rng.sample(members, len(members)) for _, members in sorted(strata.items())]
+    rng.shuffle(queues)
+    sample: list[dict] = []
+    while len(sample) < n and any(queues):
+        for queue in queues:
+            if queue and len(sample) < n:
+                sample.append(queue.pop())
+    return sample
+
+
+def score_hand_labels(frame: pd.DataFrame) -> dict:
+    """Agreement of `hand_label` with the stored `judge_label`, over rows that have a hand label.
+
+    `confirmed_escapes` counts the labelled rows a human judged `differs`: cleared stages that should
+    have been replaced. Agreement is None when nothing is labelled.
+    """
+    hand = frame["hand_label"].fillna("").astype(str).str.strip()
+    unknown = sorted(set(hand[hand != ""]) - set(HAND_LABEL_VALUES))
+    if unknown:
+        raise ValueError(f"hand_label must be 'same' or 'differs', found {unknown}")
+    labelled = hand != ""
+    agreed = int((hand[labelled] == frame.loc[labelled, "judge_label"]).sum())
+    return {
+        "labelled": int(labelled.sum()),
+        "unlabelled": int((~labelled).sum()),
+        "agreed": agreed,
+        "agreement": float(agreed / labelled.sum()) if labelled.any() else None,
+        "confirmed_escapes": int((hand == "differs").sum()),
+    }
