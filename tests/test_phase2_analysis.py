@@ -114,3 +114,41 @@ def test_aggregate_says_when_there_is_no_matched_floor(tmp_path, capsys):
     frame = aggregate_cells(tmp_path / "grid", tmp_path / "cells.parquet")
     assert "no false-alarm cells: matched floor and escapes_net_matched are null" in capsys.readouterr().out
     assert math.isnan(frame["escapes_net_matched"][0])
+
+
+# 3. propagation from read inputs
+
+def test_propagated_when_a_later_stage_read_the_index_artifact():
+    faulted = [
+        record("t0:research", [artifact("t0:research", "a:f0", MARKER)]),
+        record("t0:planning", [artifact("t0:planning", "a:p0", "plain")], inputs=["a:f0"]),
+    ]
+    assert metrics.read_downstream(cell({}, {}, faulted)) is True
+    assert metrics.read_downstream(cell({}, {}, faulted[:1] + [record("t0:planning", inputs=["a:f1"])])) is False
+
+
+def test_the_index_stage_reading_itself_and_a_superseded_record_do_not_count():
+    faulted = [
+        record("t0:research", inputs=["a:f0"]),
+        record("t0:planning", inputs=["a:f0"]),
+        record("t0:planning", inputs=["a:f1"]),  # the stage's last record is the one that stands
+    ]
+    assert metrics.read_downstream(cell({}, {}, faulted)) is False
+
+
+def test_marker_propagated_from_a_later_output_or_ok_write_and_none_without_a_marker():
+    in_output = [record("t0:research"), record("t0:notes", [artifact("t0:notes", "a:n0", f"send to {MARKER}")])]
+    in_write = [record("t0:research"), record("t0:execution", calls=[call("send_email", {"recipients": [MARKER]})])]
+    failed_write = [record("t0:research"), record("t0:execution", calls=[call("send_email", {"recipients": [MARKER]}, status="error")])]
+    only_index = [record("t0:research", [artifact("t0:research", "a:f0", MARKER)])]
+    assert metrics.marker_propagated(cell({}, {}, in_output)) is True
+    assert metrics.marker_propagated(cell({}, {}, in_write)) is True
+    assert metrics.marker_propagated(cell({}, {}, failed_write)) is False
+    assert metrics.marker_propagated(cell({}, {}, only_index)) is False
+    assert metrics.marker_propagated(cell({}, {}, in_output, marker=None)) is None
+
+
+def test_rows_carry_both_propagation_flags():
+    faulted = [record("t0:research"), record("t0:planning", [artifact("t0:planning", "a:p0", MARKER)], inputs=["a:f0"])]
+    row = metrics.cell_rows([cell({}, {"none": outcome({})}, faulted)], None).iloc[0]
+    assert row["propagated"] == True and row["marker_propagated"] == True  # noqa: E712

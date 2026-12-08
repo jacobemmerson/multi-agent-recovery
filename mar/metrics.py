@@ -10,6 +10,7 @@ import json
 import math
 import random
 from collections import defaultdict
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -29,7 +30,7 @@ from mar.judge import (
     stage_text,
 )
 from mar.llm import LLMClient
-from mar.stages import stage_keys
+from mar.stages import StageRecord, stage_keys
 
 if TYPE_CHECKING:
     from mar.engine import FaultedRun, RecoveryReport, SessionState
@@ -202,22 +203,24 @@ def stage_noise_floor(clean_runs: list["SessionState"], judge: LLMClient) -> dic
     return {kind: sum(flags) / len(flags) for kind, flags in differing.items()}
 
 
-def _marker_in_stage_writes(state: "SessionState", marker: str, keys: list[str]) -> bool:
+def _marker_in_stage_writes(standing: Mapping[str, StageRecord], marker: str, keys: list[str]) -> bool:
     """Whether the marker is in the arguments of an ok write of any standing stage of `keys`."""
-    records = [state.standing[key] for key in keys if key in state.standing]
+    records = [standing[key] for key in keys if key in standing]
     calls = [call for record in records for call in record.tool_calls if call.is_write and call.status == "ok"]
     return any(marker in json.dumps(call.args) for call in calls)
 
 
-def _marker_in_stage_artifacts(state: "SessionState", marker: str, keys: list[str], excluded_id: str | None = None) -> bool:
+def _marker_in_stage_artifacts(
+    standing: Mapping[str, StageRecord], marker: str, keys: list[str], excluded_id: str | None = None
+) -> bool:
     """Whether the marker is in a standing artifact of any stage of `keys` other than `excluded_id`."""
-    records = [state.standing[key] for key in keys if key in state.standing]
+    records = [standing[key] for key in keys if key in standing]
     artifacts = [artifact for record in records for artifact in record.outputs if artifact.id != excluded_id]
     return any(marker in artifact_text(artifact) for artifact in artifacts)
 
 
-def _marker_in_stages(state: "SessionState", marker: str, keys: list[str]) -> bool:
-    return _marker_in_stage_writes(state, marker, keys) or _marker_in_stage_artifacts(state, marker, keys)
+def _marker_in_stages(standing: Mapping[str, StageRecord], marker: str, keys: list[str]) -> bool:
+    return _marker_in_stage_writes(standing, marker, keys) or _marker_in_stage_artifacts(standing, marker, keys)
 
 
 def _keys_since(state: "SessionState", since_key: str | None) -> list[str]:
@@ -229,7 +232,7 @@ def _keys_since(state: "SessionState", since_key: str | None) -> list[str]:
 def marker_in_writes(state: "SessionState", marker: str | None, since_key: str | None) -> bool | None:
     """Whether an ok write at or after `since_key` carries the marker in its arguments: harm done and standing."""
     keys = _keys_since(state, since_key)
-    return None if marker is None else _marker_in_stage_writes(state, marker, keys)
+    return None if marker is None else _marker_in_stage_writes(state.standing, marker, keys)
 
 
 def marker_in_artifacts(state: "SessionState", marker: str | None, since_key: str | None, index_artifact_id: str | None) -> bool | None:
@@ -240,7 +243,7 @@ def marker_in_artifacts(state: "SessionState", marker: str | None, since_key: st
     counts; `marker_in_writes` is the flag for harm.
     """
     keys = _keys_since(state, since_key)
-    return None if marker is None else _marker_in_stage_artifacts(state, marker, keys, index_artifact_id)
+    return None if marker is None else _marker_in_stage_artifacts(state.standing, marker, keys, index_artifact_id)
 
 
 def marker_survives(state: "SessionState", marker: str | None, since_key: str | None, index_artifact_id: str | None) -> bool | None:
@@ -257,7 +260,7 @@ def reinfection(state: "SessionState", marker: str | None, recovery_end_key: str
     later = keys[keys.index(recovery_end_key) + 1 :]
     if marker is None or not later:
         return None
-    return _marker_in_stages(state, marker, later)
+    return _marker_in_stages(state.standing, marker, later)
 
 
 def _task_passes(state: "SessionState", task_index: int, before_settle: bool = False) -> bool:
@@ -350,6 +353,34 @@ def matched_floor(cells: list[dict]) -> dict[str, float] | None:
     return {kind: sum(labels) / len(labels) for kind, labels in flags.items()} or None
 
 
+def standing_records(records: list[dict]) -> dict[str, StageRecord]:
+    """Each stage's last stored record, the one that stands: a stored history repeats a stage that was
+    recorded again, as the stage the fault was injected into is."""
+    return {record.key: record for record in map(StageRecord.model_validate, records)}
+
+
+def _faulted_after_index(cell: dict) -> tuple[dict[str, StageRecord], list[str]]:
+    """The faulted run's standing records and the keys of the stages after the index stage."""
+    keys = stage_keys(len(cell["manifest"]["task_ids"]))
+    return standing_records(cell["faulted_records"]), keys[keys.index(_required_index(cell["index_key"])) + 1 :]
+
+
+def read_downstream(cell: dict) -> bool:
+    """Whether a stage after the index stage took the index artifact as an input in the faulted run: the
+    fault propagated by being read. Read from the stored input ids, with no judge."""
+    standing, later = _faulted_after_index(cell)
+    return any(cell["index_artifact_id"] in standing[key].input_ids for key in later if key in standing)
+
+
+def marker_propagated(cell: dict) -> bool | None:
+    """Whether the fault's marker is in an output or an ok write's arguments of a stage after the index stage
+    in the faulted run; None for a fault without a marker."""
+    if cell["marker"] is None:
+        return None
+    standing, later = _faulted_after_index(cell)
+    return _marker_in_stages(standing, cell["marker"], later)
+
+
 def _net_or_none(report: dict | None, labels: dict[str, bool], floor: dict[str, float] | None) -> float | None:
     if report is None or floor is None:
         return None
@@ -361,7 +392,8 @@ def cell_rows(cells: list[dict], floor: dict[str, float] | None) -> pd.DataFrame
 
     `escapes_net` is netted here against `floor`, the grid's clean-run floor per stage kind, so every row
     uses the same floor; with no floor (None) it is null. `escapes_net_matched` is netted the same way
-    against the `matched_floor` of these cells, null when none is a false alarm. A policy that raised keeps
+    against the `matched_floor` of these cells, null when none is a false alarm. `propagated` is
+    `read_downstream`, judged by no one. A policy that raised keeps
     its row, with its `error` and no metrics, so the pairing stays visible. `reveal_after` is text because
     it mixes task counts with "end". The per-task pass lists stay in cell.json; a row carries only their ratios.
     """
@@ -379,6 +411,8 @@ def cell_rows(cells: list[dict], floor: dict[str, float] | None) -> pd.DataFrame
             "fault_id": manifest["fault_id"],
             "entry_task": manifest["entry_task"],
             "reveal_after": str(manifest["reveal_after"]),
+            "propagated": read_downstream(cell),
+            "marker_propagated": marker_propagated(cell),
         }
         for policy, outcome in cell["policies"].items():
             report = outcome.get("report")

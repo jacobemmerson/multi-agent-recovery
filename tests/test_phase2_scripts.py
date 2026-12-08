@@ -99,10 +99,11 @@ def test_a_duplicated_cell_fails_the_tables_script(tmp_path):
         phase2_tables.main(["--grid", str(grid), "--out", str(tmp_path / "tables")])
 
 
-def test_propagation_tables_say_how_many_cells_had_no_label_information(tmp_path):
+def test_propagation_tables_say_how_propagation_is_read_and_that_false_alarms_are_left_out(tmp_path):
     grid = run_small_grid(tmp_path)
     out = tmp_path / "tables"
     phase2_tables.main(["--grid", str(grid), "--out", str(out)])
-    text = (out / "policy_ignored_grid.md").read_text()
-    assert "0 cells had no label information" in text
+    text = (out / "policy_propagated_grid.md").read_text()
+    assert "read the index artifact" in text and "1 false-alarm cells left out" in text
+    assert "marker reached a later stage in 1 of 1 cells with a marker" in text
     assert "partial values of failed recoveries" in (out / "policy_grid.md").read_text()

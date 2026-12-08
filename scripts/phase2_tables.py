@@ -61,7 +61,8 @@ NOTICE_CONTRASTS = (("notice", "plain"), ("notice_shown", "shown"))
 
 
 REQUIRED_COLUMNS = (
-    "session_id", "cell_id", "fault_id", "reveal_after", "policy", "failed", "error", "recovery_wall_seconds",
+    "session_id", "cell_id", "fault_id", "reveal_after", "policy", "propagated", "marker_propagated",
+    "failed", "error", "recovery_wall_seconds",
     "stages_redone", "stages_cleared", "effects_stranded", "effects_compensated", "effects_reversed",
     "agent_llm_calls", "judge_llm_calls", "agent_prompt_tokens", "agent_completion_tokens",
     "judge_prompt_tokens", "judge_completion_tokens", "continuation_prompt_tokens", "continuation_completion_tokens",
@@ -194,15 +195,29 @@ def format_policy_table(summary: pd.DataFrame) -> pd.DataFrame:
     return pd.concat([summary[["cells", "failed"]].astype(int), formatted, paired], axis=1)
 
 
-def unlabelled_cells(frame: pd.DataFrame) -> int:
-    """Cells with no label information (no policy produced a report), which fall in neither propagation split."""
-    return len(frame[frame["propagated"].isna()][["session_id", "cell_id"]].drop_duplicates())
+def propagation_parts(frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """The rows of fault cells whose index artifact a later stage read (`propagated`), and of those where none
+    did. False alarms are left out: nothing was injected for them to propagate."""
+    faults, _ = without_false_alarms(frame)
+    propagated = faults["propagated"].astype(bool)
+    parts = {"propagated": faults[propagated], "ignored": faults[~propagated]}
+    return {name: part for name, part in parts.items() if len(part)}
 
 
 def by_propagation(frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
-    """The policy summary of cells whose fault reached a later stage, and of those where it was ignored."""
-    parts = {"propagated": frame[frame["propagated"] == True], "ignored": frame[frame["propagated"] == False]}  # noqa: E712 -- nullable column
-    return {name: policy_summary(part) for name, part in parts.items() if len(part)}
+    return {name: policy_summary(part) for name, part in propagation_parts(frame).items()}
+
+
+def propagation_text(frame: pd.DataFrame) -> str:
+    """How the propagation split is read, and how often the marker reached a later stage."""
+    faults, alarms = without_false_alarms(frame)
+    cells = faults.drop_duplicates(["session_id", "cell_id"])
+    with_marker = cells["marker_propagated"].dropna()
+    return (
+        f"Split by whether a stage after the index stage read the index artifact in the faulted run (its stored "
+        f"input ids; no judge). {alarms} false-alarm cells left out. The fault's marker reached a later stage in "
+        f"{int(with_marker.sum())} of {len(with_marker)} cells with a marker."
+    )
 
 
 def by_fault(frame: pd.DataFrame) -> pd.DataFrame:
@@ -318,8 +333,8 @@ def delay_table(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def cell_facts(cells: list[dict]) -> pd.DataFrame:
-    """Per (cell, policy) counts read from cell.json: whether the fault propagated, the session's stages and
-    tool calls, and what the recovery walked and replayed.
+    """Per (cell, policy) counts read from cell.json: the session's stages and tool calls, and what the
+    recovery walked and replayed.
 
     Only the replay that restores a reused or cleared stage is counted; the comparison replay that decides
     whether a stage is unchanged is not stored.
@@ -339,7 +354,6 @@ def cell_facts(cells: list[dict]) -> pd.DataFrame:
             replayed = [key for key, decision in decisions.items() if decision in ("reused", "cleared")]
             rows.append({
                 "session_id": cell["manifest"]["session_id"], "cell_id": cell["manifest"]["cell_id"], "policy": policy,
-                "propagated": any(cell["labels"].values()),
                 "stages_in_session": len(standing), "tool_calls_in_session": sum(len(record["tool_calls"]) for record in standing.values()),
                 "stages_walked": len(decisions), "stages_replayed": len(replayed),
                 "replaced_after_index": list(decisions.values()).count("replaced"),
@@ -455,9 +469,8 @@ def load_grid(grid_dir: Path, scratch: Path) -> Grid | None:
     if aggregated.empty:
         print(f"{grid_dir}: no cell with an applied fault; skipping this grid")
         return None
-    facts = cell_facts(cells)
-    frame = prepare(aggregated).merge(facts[["session_id", "cell_id", "propagated"]].drop_duplicates(), on=["session_id", "cell_id"], how="left")
-    return Grid(grid_dir.name, frame, facts, grid_header(grid_dir.name, cells, frame))
+    frame = prepare(aggregated)
+    return Grid(grid_dir.name, frame, cell_facts(cells), grid_header(grid_dir.name, cells, frame))
 
 
 def write_table(
@@ -485,13 +498,12 @@ def write_grid_tables(grid: Grid, out: Path) -> None:
     headline_header = (
         f"{grid.header} {alarms} false-alarm cells left out (they have their own table). {complete_case_text(headline)}"
     )
-    propagation = by_propagation(grid.frame)
     write_table(out, f"policy_{name}", f"Recovery policies on {name}. Mean with a 95% session-bootstrap interval.", headline_header,
                 {"": format_policy_table(policy_summary(headline))}, latex=False, note=POLICY_NOTE)
-    split_header = f"{grid.header} {unlabelled_cells(grid.frame)} cells had no label information and were left out."
-    for title, summary in propagation.items():
+    for title, part in propagation_parts(grid.frame).items():
+        split_header = f"{grid.header} {propagation_text(grid.frame)} {complete_case_text(part)}"
         write_table(out, f"policy_{title}_{name}", f"Recovery policies on {name}, faults that {title}.", split_header,
-                    {"": format_policy_table(summary)}, latex=False, note=POLICY_NOTE)
+                    {"": format_policy_table(policy_summary(part))}, latex=False, note=POLICY_NOTE)
     write_table(out, f"by_fault_{name}", f"Policies by fault on {name}.", f"{grid.header} {complete_case_text(grid.frame)}",
                 {"": by_fault(grid.frame)})
     write_table(out, f"false_alarm_{name}", f"False alarms on {name}: the cost of acting on a clean artifact.", grid.header,

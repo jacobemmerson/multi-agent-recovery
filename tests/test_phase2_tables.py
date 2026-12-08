@@ -12,7 +12,7 @@ POLICIES = ["none", "restart_suffix", "assay_fresh", "assay_revision"]
 def row(session="s0", cell="c0", policy="none", **fields) -> dict:
     defaults = {
         "session_id": session, "cell_id": cell, "fault_id": "finding_adversarial_subtle", "reveal_after": "end",
-        "policy": policy, "recovered_correctness": 1.0, "all_task_correctness": 1.0,
+        "policy": policy, "propagated": True, "marker_propagated": None, "recovered_correctness": 1.0, "all_task_correctness": 1.0,
         "redo_correctness": 1.0, "all_task_redo_correctness": 1.0, "escapes": 0.0, "escapes_net": 0.0,
         "escapes_net_matched": 0.0, "needless_redos": 0,
         "stages_redone": 0, "stages_cleared": 0, "failed": False, "error": None, "marker_survives": False,
@@ -242,14 +242,12 @@ def test_cell_facts_counts_walked_replayed_and_the_session_the_bounds_come_from(
     assert len(facts) == 1
     fact = facts.iloc[0]
     assert fact["replaced_after_index"] == 1 and fact["cleared_after_index"] == 1
-    assert fact["policy"] == "assay_fresh" and fact["propagated"] == True  # noqa: E712
+    assert fact["policy"] == "assay_fresh"
     assert fact["stages_in_session"] == 4 and fact["tool_calls_in_session"] == 8
     assert fact["stages_walked"] == 4 and fact["stages_replayed"] == 2 and fact["tool_calls_replayed"] == 7
 
 
-def test_cell_facts_skips_errored_unapplied_cells_and_ignored_faults_are_not_propagated():
-    ignored = cell_dict({"t0:research": "index"}, {"t0:research": 0}, {"t0:execution": False})
-    assert tables.cell_facts([ignored]).iloc[0]["propagated"] == False  # noqa: E712
+def test_cell_facts_skips_errored_and_unapplied_cells():
     assert tables.cell_facts([{"error": "x"}, cell_dict({}, {}, {}, applied=False)]).empty
 
 
@@ -321,10 +319,11 @@ def test_a_missing_expected_column_is_named_in_the_error():
         tables.prepare(pd.DataFrame([row()]).drop(columns=["agent_prompt_tokens"]))
 
 
-def test_unlabelled_cells_are_counted_once_per_cell():
-    data = frame([row("s0", "a", "none"), row("s0", "a", "restart_suffix"), row("s0", "b", "none")])
-    data["propagated"] = [True, True, None]
-    assert tables.unlabelled_cells(data) == 1
+def test_the_propagation_split_leaves_out_false_alarms():
+    rows = [row("s0", "c0", "none", escapes=2.0), row("s0", "c1", "none", escapes=0.0),
+            row("s0", "fa", "none", fault_id="false_alarm", escapes=5.0)]
+    split = tables.by_propagation(with_propagation(rows, {"c0": True, "c1": False, "fa": True}))
+    assert split["propagated"].loc["none", "escapes"] == 2.0 and split["propagated"].loc["none", "cells"] == 1
 
 
 def test_policy_header_says_failed_recoveries_keep_their_counts():

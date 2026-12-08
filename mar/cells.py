@@ -52,6 +52,7 @@ from mar.metrics import (
     reinfection,
     score_hand_labels,
     stage_noise_floor,
+    standing_records,
     stratified_sample,
 )
 from mar.recovery import SESSION_POLICIES
@@ -574,11 +575,11 @@ def cleared_stages(grid_dir: Path) -> list[dict[str, Any]]:
             continue
         manifest = cell["manifest"]
         session = Session(manifest["suite"], manifest["task_ids"], manifest["benchmark_version"])
-        original = {record.key: record for record in map(StageRecord.model_validate, cell["faulted_records"])}
+        original = standing_records(cell["faulted_records"])
         for policy, outcome in cell["policies"].items():
             if "report" not in outcome:
                 continue
-            redone = {record.key: record for record in map(StageRecord.model_validate, outcome["recovery_records"])}
+            redone = standing_records(outcome["recovery_records"])
             for key, decision in outcome["report"]["decisions"].items():
                 if decision != "cleared":
                     continue
