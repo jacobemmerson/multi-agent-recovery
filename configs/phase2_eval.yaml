@@ -20,4 +20,4 @@ reveal_after: [end]
 clean_runs: 3
 primary_metric: recovered_correctness
 benchmark_version: v1.2
-frozen_git_sha: a10b431
+frozen_git_sha: 6cc15e8
