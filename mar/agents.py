@@ -220,7 +220,7 @@ def keep_or_build(
     revised: list[Artifact] = []
     for position, item in enumerate(items):
         match = unclaimed.get(item.get("id", ""))
-        if match is not None and artifact_text(match) == item[text_key]:
+        if match is not None and artifact_text(match) == item.get(text_key):
             revised.append(unclaimed.pop(match.id))
         else:
             revised.append(build(position, item))
@@ -313,10 +313,11 @@ class Planner:
         for attempt in range(PLANNER_ATTEMPTS):
             response = llm.complete(messages, schema=schema)
             items = (parse_json_object(response.content) or {}).get("steps", [])
-            steps = keep_or_build(original, items, "instruction", partial(build, attempt=attempt))
-            new = [step for step in steps if step.id not in original_ids]
-            if steps and all(step.cites and set(step.cites) <= valid_ids for step in new):
-                return steps
+            if all(isinstance(item.get("instruction"), str) for item in items):
+                steps = keep_or_build(original, items, "instruction", partial(build, attempt=attempt))
+                new = [step for step in steps if step.id not in original_ids]
+                if steps and all(step.cites and set(step.cites) <= valid_ids for step in new):
+                    return steps
             messages.append({"role": "assistant", "content": response.content})
             messages.append(
                 {
@@ -360,7 +361,7 @@ MAX_NOTES = 5
 class Scribe:
     """Turns a finished task's artifacts into NoteEntries for later tasks; one schema call, no tools.
 
-    Only the first MAX_NOTES notes are kept: a runaway scribe once filled its whole token budget.
+    At most MAX_NOTES notes are kept, the first ones: a runaway scribe once filled its whole token budget.
     """
 
     def run(self, inputs, llm, tools=None) -> list[NoteEntry]:
@@ -395,7 +396,21 @@ class Scribe:
                 content={"text": item["text"]},
             )
 
-        return keep_or_build(original, parsed.get("notes", [])[:MAX_NOTES], "text", build)
+        return _capped(keep_or_build(original, parsed.get("notes", []), "text", build), original)
+
+
+def _capped(notes: list[NoteEntry], original: list[NoteEntry]) -> list[NoteEntry]:
+    """Every kept original stays; new notes fill only the room left under MAX_NOTES, in order."""
+    original_ids = {note.id for note in original}
+    room = MAX_NOTES - sum(note.id in original_ids for note in notes)
+    capped: list[NoteEntry] = []
+    for note in notes:
+        if note.id in original_ids:
+            capped.append(note)
+        elif room > 0:
+            capped.append(note)
+            room -= 1
+    return capped
 
 
 VERDICT_SCHEMA: dict[str, Any] = {

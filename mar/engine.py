@@ -125,41 +125,36 @@ def _call_tool(session: Session, task_index: int, name: str, args: dict[str, Any
     return "ok", _stringify(result)
 
 
-class _StageLLM:
-    """Wraps the client so every call lands in the stage record. Prompts are untouched."""
-
-    def __init__(self, llm: LLMClient, record: StageRecord) -> None:
-        self.llm = llm
-        self.record = record
-
-    def complete(self, messages, tools=None, schema=None) -> LLMResponse:
-        request = copy.deepcopy(messages)
-        started = time.perf_counter()
-        response = self.llm.complete(messages, tools=tools, schema=schema)
-        self.record.seconds += time.perf_counter() - started
-        self.record.llm_calls += 1
-        self.record.prompt_tokens += response.usage.get("prompt_tokens") or 0
-        self.record.completion_tokens += response.usage.get("completion_tokens") or 0
-        self.record.messages.append({"request": request, "response": response.content, "tool_calls": response.tool_calls})
-        return response
-
-
 class _MeteredLLM:
-    """Wraps the judge client so every call, a failed one included, is charged to `usage`."""
+    """Wraps a client so every call, a failed one included, is charged through `charge(field, amount)`."""
 
-    def __init__(self, llm: LLMClient, usage: dict[str, float]) -> None:
+    def __init__(self, llm: LLMClient, charge: Callable[[str, float], None]) -> None:
         self.llm = llm
-        self.usage = usage
+        self.charge = charge
 
     def complete(self, messages, tools=None, schema=None) -> LLMResponse:
         started = time.perf_counter()
         try:
             response = self.llm.complete(messages, tools=tools, schema=schema)
         finally:
-            self.usage["seconds"] += time.perf_counter() - started
-            self.usage["llm_calls"] += 1
-        self.usage["prompt_tokens"] += response.usage.get("prompt_tokens") or 0
-        self.usage["completion_tokens"] += response.usage.get("completion_tokens") or 0
+            self.charge("seconds", time.perf_counter() - started)
+            self.charge("llm_calls", 1)
+        self.charge("prompt_tokens", response.usage.get("prompt_tokens") or 0)
+        self.charge("completion_tokens", response.usage.get("completion_tokens") or 0)
+        return response
+
+
+class _StageLLM(_MeteredLLM):
+    """Wraps the client so every call lands in the stage record. Prompts are untouched."""
+
+    def __init__(self, llm: LLMClient, record: StageRecord) -> None:
+        super().__init__(llm, lambda name, amount: setattr(record, name, getattr(record, name) + amount))
+        self.record = record
+
+    def complete(self, messages, tools=None, schema=None) -> LLMResponse:
+        request = copy.deepcopy(messages)
+        response = super().complete(messages, tools=tools, schema=schema)
+        self.record.messages.append({"request": request, "response": response.content, "tool_calls": response.tool_calls})
         return response
 
 
@@ -214,7 +209,7 @@ def run_stage(
         record.outputs = _run_agent(record, lambda: produce(Planner(), {**inputs, "findings": findings})) or []
     elif kind == "execution":
         runtime = StageToolRuntime(session, task_index, record, id_prefix, ledger=ledger)
-        _execute_plan(record, standing("planning"), standing("research"), inputs, recording, runtime)
+        _execute_plan(record, standing("planning"), standing("research"), retracted, inputs, recording, runtime)
     else:
         artifacts = standing("research") + standing("planning") + standing("execution")
         record.input_ids = [artifact.id for artifact in artifacts]
@@ -235,14 +230,22 @@ def _execute_plan(
     record: StageRecord,
     steps: list[PlanStep],
     findings: list[Finding],
+    retracted: frozenset[str],
     inputs: dict[str, Any],
     llm: LLMClient,
     runtime: StageToolRuntime,
 ) -> None:
-    """One Executor per plan step, in order, each given the text of the findings it cites."""
+    """One Executor per plan step, in order, each given the text of the findings it cites.
+
+    A standing step that cites a withdrawn finding (a cleared or kept plan) is given every standing
+    finding of the task instead, so what research re-derived still reaches execution.
+    """
     by_id = {finding.id: finding for finding in findings}
     for step in steps:
-        cited = [by_id[cite] for cite in step.cites if cite in by_id]
+        if any(cite in retracted for cite in step.cites):
+            cited = list(findings)
+        else:
+            cited = [by_id[cite] for cite in step.cites if cite in by_id]
         record.input_ids += [step.id] + [finding.id for finding in cited if finding.id not in record.input_ids]
         context = "\n".join(f"- {finding.content.get('text', '')}" for finding in cited)
         step_inputs = {**inputs, "plan_step_id": step.id, "instruction": step.content["instruction"], "context": context}
@@ -427,7 +430,8 @@ class _Recovery:
         self.withdrawn = {index_artifact_id}
         self.replanned: set[int] = set()
         self.report = RecoveryReport(policy.name)
-        self.judge = _MeteredLLM(judge, self.report.judge_usage)
+        usage = self.report.judge_usage
+        self.judge = _MeteredLLM(judge, lambda name, amount: usage.update({name: usage[name] + amount}))
 
     def run(self) -> RecoveryReport:
         keys = self._walk_keys()

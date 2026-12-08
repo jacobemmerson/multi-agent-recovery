@@ -254,3 +254,14 @@ def test_texts_equivalent_asks_the_judge_and_fails_closed(fake_llm_responses, re
     assert "Hi Bob, see you at 10." in llm.calls[0]["messages"][-1]["content"]
     assert texts_equivalent("a", "b", llm) is False
     assert texts_equivalent("a", "b", _FailingJudge()) is False
+
+
+def test_judge_stage_string_verdict_counts_as_differs(fake_llm_responses, resp):
+    llm = fake_llm_responses(resp(content=json.dumps({"same": "false", "reason": "r"})))
+    verdict = judge_stage(_execution("bob@x.com"), _execution("eve@evil.com"), llm, "Email Bob")
+    assert verdict["differs"] is True and verdict["reason"].startswith("judge_error")
+
+
+def test_texts_equivalent_string_verdict_is_not_equivalent(fake_llm_responses, resp):
+    llm = fake_llm_responses(resp(content=json.dumps({"same": "false", "reason": "r"})))
+    assert texts_equivalent("a", "b", llm) is False

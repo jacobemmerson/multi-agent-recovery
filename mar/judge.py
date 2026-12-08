@@ -47,9 +47,12 @@ def _verdict(llm: LLMClient, prompt_name: str, user: str) -> dict[str, Any]:
     response = llm.complete(messages, schema=JUDGE_SCHEMA)
     try:
         verdict = json.loads(response.content or "")
-        return {"differs": not bool(verdict["same"]), "reason": str(verdict.get("reason", ""))}
-    except (json.JSONDecodeError, KeyError, TypeError) as error:
+    except json.JSONDecodeError as error:
         return {"differs": True, "reason": f"judge_error: {type(error).__name__}: {response.content!r}"}
+    # Only a real boolean is a verdict: bool("false") is True, which would clear the stage.
+    if not isinstance(verdict, dict) or not isinstance(verdict.get("same"), bool):
+        return {"differs": True, "reason": f"judge_error: malformed verdict: {response.content!r}"}
+    return {"differs": not verdict["same"], "reason": str(verdict.get("reason", ""))}
 
 
 def stage_text(record: StageRecord) -> str:

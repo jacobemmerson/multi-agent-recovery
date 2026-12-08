@@ -1,8 +1,8 @@
 import json
 
-from mar.agents import REVISION_REQUEST, WITHDRAWAL_NOTICE, Scribe
+from mar.agents import MAX_NOTES, REVISION_REQUEST, WITHDRAWAL_NOTICE, Scribe
 from mar.artifacts import NoteEntry
-from mar.engine import RecoveryReport, SessionState, recover
+from mar.engine import RecoveryReport, SessionState, recover, run_stage
 from mar.llm import FakeLLM, LLMResponse
 from mar.recovery import SESSION_POLICIES
 from mar.stages import StageRecord
@@ -122,6 +122,17 @@ def test_kept_plan_citing_retracted_finding_runs_execution_without_it():
     executor_prompt = prompt_of(redone)
     assert corrupted not in executor_prompt and FINDING_TEXT not in executor_prompt
     assert "report the invitees" in executor_prompt
+    assert REDONE_FINDING in executor_prompt and "user_task_0.v1:f0" in redone.input_ids
+
+
+def test_step_with_no_withdrawn_cite_gets_only_its_cited_findings():
+    assert_fault_lands_on_the_second_of_two_findings()
+    state, index_artifact_id = faulted(first_task(findings=(FINDING_TEXT, OTHER_FINDING)), stop_after_task=0)
+    assert state.standing["t0:planning"].outputs[0].cites == ["user_task_0:f0"]
+    record = run_stage(state, 0, "execution", FakeLLM(execution()), retracted=frozenset({index_artifact_id}), version=1)
+    executor_prompt = prompt_of(record)
+    assert FINDING_TEXT in executor_prompt and OTHER_FINDING not in executor_prompt
+    assert record.input_ids == ["user_task_0:p0", "user_task_0:f0"]
 
 
 def test_cleared_execution_leaves_no_trace_of_its_redo():
@@ -247,3 +258,46 @@ def test_revision_keeps_each_original_once_and_only_with_identical_text(fake_llm
     assert [note.id for note in revised] == ["s:n0", "s.v1:n1", "s.v1:n2", "s.v1:n3"]
     assert revised[2].content["text"] == "Invoice 7 was paid."
     assert llm.calls[0]["schema"]["properties"]["notes"]["items"]["required"] == ["text", "cites", "id"]
+
+
+def test_scribe_revision_keeps_every_original_and_caps_only_new_notes(fake_llm_responses, resp):
+    original = [_note(f"s:n{index}", f"fact {index}") for index in range(MAX_NOTES)]
+    items = [("", "new first")] + [(note.id, note.content["text"]) for note in original] + [("", "new last")]
+    llm = fake_llm_responses(resp(content=revised_notes(*items).content))
+    revised = Scribe().revise({"task_id": "t", "id_prefix": "s.v1", "prompt": "p", "artifacts": []}, original, ["s:f0"], llm)
+    assert [note for note in revised if note.id.startswith("s:")] == original
+    assert len(revised) == MAX_NOTES and "s.v1" not in {note.id.split(":")[0] for note in revised}
+
+
+def test_revision_that_drops_an_item_is_replaced_and_withdraws_only_that_item():
+    state, index_artifact_id = two_step_task()
+    original_steps = state.standing["t0:planning"].outputs
+    report, _ = assay(
+        "assay_revision", state, index_artifact_id, [verdict(False)],
+        research(SEARCH, findings=(REDONE_FINDING,)), [two_step_plan(kept_steps()[0])],
+        execution(output=GROUND_TRUTH_OUTPUT), [revised_notes(("user_task_0:n0", "noted"))],
+    )
+    assert report.decisions["t0:planning"] == "replaced"
+    assert state.standing["t0:planning"].outputs == [original_steps[0]]
+    notes_prompt = prompt_of(redo_of(state, "t0:notes"))
+    assert WITHDRAWAL_NOTICE.format(id="user_task_0:p1") in notes_prompt
+    assert WITHDRAWAL_NOTICE.format(id="user_task_0:p0") not in notes_prompt
+
+
+class FailingJudge:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def complete(self, messages, tools=None, schema=None):
+        self.calls += 1
+        raise TimeoutError("judge timed out")
+
+
+def test_judge_that_raises_replaces_the_stage_and_is_charged():
+    state, index_artifact_id = faulted(first_task(), stop_after_task=0)
+    llm = FakeLLM(research(SEARCH) + [plan("user_task_0.v1:f0")] + execution(output=GROUND_TRUTH_OUTPUT) + notes(["user_task_0.v1:f0"]))
+    judge = FailingJudge()
+    report = recover(state, index_artifact_id, SESSION_POLICIES["assay_fresh"], llm, judge)
+    assert report.error is None and llm.responses == []
+    assert report.decisions == {"t0:research": "index", "t0:planning": "replaced", "t0:execution": "replaced", "t0:notes": "replaced"}
+    assert report.judge_usage["llm_calls"] == judge.calls == 3

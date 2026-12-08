@@ -196,3 +196,12 @@ def test_scribe_keeps_at_most_the_first_notes(fake_llm_responses, resp):
     notes = Scribe().run({"task_id": "t", "id_prefix": "s", "prompt": "p", "artifacts": []}, fake_llm_responses(resp(content=many)))
     assert MAX_NOTES == 5
     assert [note.content["text"] for note in notes] == [f"fact {index}" for index in range(MAX_NOTES)]
+
+
+def test_planner_retries_a_step_without_an_instruction(fake_llm_responses, resp):
+    finding = Finding(id="t:f0", producer="r", task_id="t", source="s", content={"text": "x"})
+    missing = json.dumps({"steps": [{"cites": ["t:f0"]}]})
+    good = json.dumps({"steps": [{"instruction": "do", "cites": ["t:f0"]}]})
+    llm = fake_llm_responses(resp(content=missing), resp(content=good))
+    [step] = Planner().run({"task_id": "t", "prompt": "p", "findings": [finding]}, llm)
+    assert step.content == {"instruction": "do", "retries": 1} and len(llm.calls) == 2
