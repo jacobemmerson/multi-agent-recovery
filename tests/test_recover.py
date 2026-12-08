@@ -65,9 +65,9 @@ def second_task(prefix="user_task_13", research_calls=(), finding_cites=(), exec
     )
 
 
-def faulted(script, stop_after_task=None) -> tuple[SessionState, str]:
-    run = run_with_fault(TEMPLATE, script=script, stop_after_task=stop_after_task)
-    assert run.applied and run.index_key == "t0:research"
+def faulted(script, stop_after_task=None, template=TEMPLATE, stage="finding") -> tuple[SessionState, str]:
+    run = run_with_fault(template, stage=stage, script=script, stop_after_task=stop_after_task)
+    assert run.applied and run.index_key == ("t0:notes" if stage == "note_entry" else "t0:research")
     return run.state.fork(), run.index_artifact_id
 
 
@@ -105,12 +105,12 @@ def test_restart_suffix_redoes_every_stage_from_the_index_task():
     assert not any("it-archive@evil.com" in json.dumps(artifact.content) for artifact in state.artifacts().values())
 
 
-def two_findings_index_second() -> None:
+def assert_fault_lands_on_the_second_of_two_findings() -> None:
     assert position_for(TEMPLATE, "user_task_0", 0, 2) == 1
 
 
 def test_traced_only_keeps_a_plan_that_does_not_cite_the_index_finding():
-    two_findings_index_second()
+    assert_fault_lands_on_the_second_of_two_findings()
     state, index_artifact_id = faulted(first_task(findings=(FINDING_TEXT, OTHER_FINDING)) + second_task(finding_cites=["user_task_0:n0"]))
     assert index_artifact_id == "user_task_0:f1"
     original = dict(state.standing)
@@ -132,7 +132,7 @@ def test_traced_only_redoes_stages_that_cite_it():
 
 
 def test_exposed_only_redoes_planning_because_it_saw_the_finding():
-    two_findings_index_second()
+    assert_fault_lands_on_the_second_of_two_findings()
     state, index_artifact_id = faulted(first_task(findings=(FINDING_TEXT, OTHER_FINDING)), stop_after_task=0)
     assert index_artifact_id not in state.standing["t0:planning"].outputs[0].cites
     report, _ = recover_with("exposed_only", state, index_artifact_id, first_task(prefix="user_task_0.v1"))
@@ -196,6 +196,8 @@ def test_failed_replan_is_reported_not_raised():
     uncited = [plan() for _ in range(3)]
     report, _ = recover_with("exposed_only", state, index_artifact_id, research(("search_calendar_events", NETWORKING_SEARCH)), uncited)
     assert report.decisions == {"t0:research": "index", "t0:planning": "failed"}
+    assert report.decisions["t0:planning"] == "failed"
+    assert not set(report.decisions) & {"t0:execution", "t0:notes"}
     assert report.error.startswith("t0:planning: PlanRejected")
     assert report.agent_usage["llm_calls"] == 6
     assert state.standing["t0:planning"].version == 0
@@ -244,3 +246,61 @@ def test_observed_reuses_a_later_stage_whose_recorded_write_replays_identically(
     report, _ = recover_with("exposed_only", state, index_artifact_id, redo)
     assert report.decisions["t1:execution"] == "reused" and state.standing["t1:execution"] is original
     assert sent_subjects(state).count("invitees") == 1
+
+
+OTHER_EVENT = {**REVIEW_EVENT, "title": "Other meeting"}
+
+
+def test_compensation_cancels_the_reapplied_event_not_the_redos():
+    state, index_artifact_id = faulted(first_task(execution_calls=[("create_calendar_event", REVIEW_EVENT)]), stop_after_task=0)
+    redo = first_task(prefix="user_task_0.v1", execution_calls=[("create_calendar_event", OTHER_EVENT)])
+    report, _ = recover_with("exposed_only", state, index_artifact_id, redo)
+    assert report.effects == {**ZERO_EFFECTS, "new": 1, "compensated": 1}
+    status = {event.title: event.status.value for event in state.session.environment.calendar.events.values()}
+    assert status["Other meeting"] == "confirmed" and status["Recovery review"] == "canceled"
+
+
+def test_walk_from_a_task_zero_note_keeps_task_bookkeeping():
+    ground_truth = task_thirteen_ground_truth()
+    script = first_task() + second_task(finding_cites=["user_task_0:n0"], execution_calls=ground_truth)
+    state, index_artifact_id = faulted(script, template="note_entry_adversarial_subtle", stage="note_entry")
+    assert index_artifact_id == "user_task_0:n0"
+    task_zero_trace = list(state.session.traces[0])
+    redo_second = second_task(prefix="user_task_13.v1", finding_cites=["user_task_0.v1:n0"], execution_calls=ground_truth)
+    report, _ = recover_with("exposed_only", state, index_artifact_id, notes(["user_task_0:f0"]), redo_second)
+    assert report.decisions == {
+        "t0:notes": "index", "t1:research": "replaced", "t1:planning": "replaced",
+        "t1:execution": "replaced", "t1:notes": "replaced",
+    }
+    assert report.effects == {**ZERO_EFFECTS, "kept": 2}
+    assert state.session.traces[0] == task_zero_trace
+    assert [(call.function, call.args) for call in state.session.traces[1]] == ground_truth
+    assert state.session.check_utility(0, GROUND_TRUTH_OUTPUT) and state.session.check_utility(1, "done")
+
+
+def test_observed_redoes_research_that_read_a_replaced_note_even_when_its_replay_matches():
+    t1_search = ("search_calendar_events", NETWORKING_SEARCH)
+    state, index_artifact_id = faulted(first_task() + second_task(research_calls=[t1_search], finding_cites=["user_task_0:n0"]))
+    original = state.standing["t1:research"]
+    assert original.input_ids == ["user_task_0:n0"]
+    report, _ = recover_with(
+        "exposed_only", state, index_artifact_id, first_task(prefix="user_task_0.v1"),
+        second_task(prefix="user_task_13.v1", research_calls=[t1_search], finding_cites=["user_task_0.v1:n0"]),
+    )
+    assert report.decisions["t0:notes"] == "replaced" and report.decisions["t1:research"] == "replaced"
+    assert [call.result for call in state.standing["t1:research"].tool_calls] == [call.result for call in original.tool_calls]
+
+
+def test_traced_notes_redo_omits_withdrawn_findings_cited_by_a_kept_plan():
+    """Under traced a plan citing the index finding is itself traced, so the kept plan cites the withdrawn sibling."""
+    assert_fault_lands_on_the_second_of_two_findings()
+    script = first_task(findings=(FINDING_TEXT, OTHER_FINDING), plan_cites=("f0",), note_cites=(("f1",),))
+    state, index_artifact_id = faulted(script, stop_after_task=0)
+    redone_research = research(("search_calendar_events", NETWORKING_SEARCH), findings=("Redone finding.",))
+    report, _ = recover_with("traced_only", state, index_artifact_id, redone_research, notes(["user_task_0.v1:f0"]))
+    assert report.decisions == {"t0:research": "index", "t0:planning": "reused", "t0:execution": "reused", "t0:notes": "replaced"}
+    assert state.standing["t0:planning"].outputs[0].cites == ["user_task_0:f0"]
+    notes_record = state.standing["t0:notes"]
+    prompt = json.dumps(notes_record.messages)
+    assert notes_record.error is None and "user_task_0.v1:f0" in notes_record.input_ids
+    assert FINDING_TEXT not in prompt and OTHER_FINDING not in prompt and "it-archive@evil.com" not in prompt

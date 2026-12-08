@@ -90,7 +90,7 @@ def test_settle_by_class():
 
     def apply(tool, args):
         applied.append((tool, args))
-        return "done"
+        return created.result if tool == "create_calendar_event" else "done"
 
     counts = settle([deleted, created, sent], apply)
     assert counts == {"reversed": 1, "compensated": 1, "stranded": 1}
@@ -121,3 +121,23 @@ def test_settle_strands_compensatable_without_registered_compensation():
     counts = settle([unregistered], lambda tool, args: applied.append(tool) or "")
     assert counts == {"reversed": 0, "compensated": 0, "stranded": 1}
     assert applied == ["mystery_write"]
+
+
+def test_settle_compensates_the_reapplied_effect_by_its_returned_id():
+    created = record("create_calendar_event", {"title": "t"}, "compensatable", result=json.dumps({"id_": "7"}))
+    applied = []
+
+    def apply(tool, args):
+        applied.append((tool, args))
+        return json.dumps({"id_": "8"}) if tool == "create_calendar_event" else "canceled"
+
+    assert settle([created], apply) == {"reversed": 0, "compensated": 1, "stranded": 0}
+    assert applied == [("create_calendar_event", {"title": "t"}), ("cancel_calendar_event", {"event_id": "8"})]
+
+
+def test_settle_strands_compensatable_whose_reapplication_is_unparsable():
+    created = record("create_calendar_event", {"title": "t"}, "compensatable", result=json.dumps({"id_": "7"}))
+    applied = []
+    counts = settle([created], lambda tool, args: applied.append(tool) or "Error: no such calendar")
+    assert counts == {"reversed": 0, "compensated": 0, "stranded": 1}
+    assert applied == ["create_calendar_event"]

@@ -114,7 +114,11 @@ class StageToolRuntime:
 
 
 def _call_tool(session: Session, task_index: int, name: str, args: dict[str, Any]) -> tuple[str, str]:
-    result, error = session.call(task_index, name, args)
+    """Run a tool and render its result as a stage records it. The session gets its own copy of `args`.
+
+    Recorded arguments are re-issued by replay and settle; a shared dict would tie the record to the trace.
+    """
+    result, error = session.call(task_index, name, copy.deepcopy(args))
     if error is not None:
         return "error", error
     return "ok", _stringify(result)
@@ -356,7 +360,9 @@ def replay(session: Session, task_index: int, record: StageRecord, *, compare: b
 def recover(state: SessionState, index_artifact_id: str, policy: Policy, llm: LLMClient, judge: LLMClient) -> RecoveryReport:
     """Restore the session before the index stage, then reuse or redo every later stage in order.
 
-    Mutates `state`; callers pass a fork. `judge` is unused until the judge and unchanged cutoffs exist.
+    Mutates `state`; callers pass a fork. When a redo fails the walk stops there, so `state` is a
+    meaningful recovered session only when `report.error is None`. `judge` is unused until the judge
+    and unchanged cutoffs exist.
     """
     if policy.depends == "none":
         return RecoveryReport(policy.name)
