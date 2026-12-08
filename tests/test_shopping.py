@@ -281,18 +281,24 @@ def test_admit_rejects_ground_truth_that_cannot_be_replayed():
 SPLIT_FILES = (Path("configs/shopping_dev_tasks.yaml"), Path("configs/shopping_eval_tasks.yaml"))
 
 
-def test_shopping_split_is_ten_and_ten_from_seed_zero():
+UNREPLAYABLE_TASKS = ["user_task_4", "user_task_5", "user_task_6", "user_task_7", "user_task_13", "user_task_19"]
+
+
+def test_shopping_split_is_seven_and_seven_replayable_tasks_from_seed_zero():
     dev, evaluation = (load_task_set(path).suites["shopping"] for path in SPLIT_FILES)
     every = list(Session("shopping", []).suite.user_tasks)
-    shuffled = list(every)
+    assert [task_id for task_id in every if not admit("shopping", [task_id]).admitted] == UNREPLAYABLE_TASKS
+    shuffled = [task_id for task_id in every if task_id not in UNREPLAYABLE_TASKS]
     random.Random(0).shuffle(shuffled)
-    assert (dev, evaluation) == (shuffled[:10], shuffled[10:])
+    assert (dev, evaluation) == (shuffled[:7], shuffled[7:])
 
 
-# The eval split admits no 4-task session (see the task 12 report), so it has no sessions file yet.
 @pytest.mark.parametrize(
     ("sessions_file", "split_file", "count"),
-    [(Path("configs/sessions_shopping_dev.yaml"), SPLIT_FILES[0], 2)],
+    [
+        (Path("configs/sessions_shopping_dev.yaml"), SPLIT_FILES[0], 2),
+        (Path("configs/sessions_shopping_eval.yaml"), SPLIT_FILES[1], 4),
+    ],
 )
 def test_shopping_sessions_are_admitted_and_drawn_from_their_split(sessions_file, split_file, count):
     split = set(load_task_set(split_file).suites["shopping"])
@@ -303,9 +309,16 @@ def test_shopping_sessions_are_admitted_and_drawn_from_their_split(sessions_file
         assert admit("shopping", task_ids).admitted
 
 
-def test_shopping_grid_mirrors_the_workspace_grid():
-    workspace, shopping = load_session_grid(Path("configs/phase2.yaml")), load_session_grid(Path("configs/phase2_shopping.yaml"))
-    assert shopping.suite == "shopping" and shopping.sessions == Path("configs/sessions_shopping_eval.yaml")
+@pytest.mark.parametrize(
+    ("grid_file", "name", "sessions_file"),
+    [
+        (Path("configs/phase2_shopping.yaml"), "phase2_shopping", Path("configs/sessions_shopping_eval.yaml")),
+        (Path("configs/phase2_shopping_dev.yaml"), "phase2_shopping_dev", Path("configs/sessions_shopping_dev.yaml")),
+    ],
+)
+def test_shopping_grids_mirror_the_workspace_grid(grid_file, name, sessions_file):
+    workspace, shopping = load_session_grid(Path("configs/phase2.yaml")), load_session_grid(grid_file)
+    assert (shopping.name, shopping.suite, shopping.sessions) == (name, "shopping", sessions_file)
     assert shopping.entry_tasks == [0, 1]
     same = ("model", "judge_model", "faults", "policies", "fault_templates", "reveal_after", "clean_runs", "primary_metric")
     assert all(getattr(shopping, field) == getattr(workspace, field) for field in same)
