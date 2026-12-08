@@ -80,11 +80,14 @@ def test_a_grid_with_only_errored_cells_reports_in_the_header_and_skips(tmp_path
     assert "no cell with an applied fault" in capsys.readouterr().out
 
 
-def test_figure_script_writes_one_figure_per_grid(tmp_path):
+def test_figure_script_writes_the_correctness_figure_per_grid_and_the_escapes_figure_on_request(tmp_path):
     grid = run_small_grid(tmp_path)
     out = tmp_path / "figures"
     phase2_figure.main(["--grid", str(grid), "--out", str(out)])
-    assert (out / "cost_vs_escapes_grid.png").stat().st_size > 0 and (out / "cost_vs_escapes_grid.pdf").stat().st_size > 0
+    assert (out / "cost_vs_correctness_grid.png").stat().st_size > 0 and (out / "cost_vs_correctness_grid.pdf").stat().st_size > 0
+    assert not (out / "cost_vs_escapes_grid.png").exists()
+    phase2_figure.main(["--grid", str(grid), "--out", str(out), "--escapes"])
+    assert (out / "cost_vs_escapes_grid.png").stat().st_size > 0
 
 
 def test_a_duplicated_cell_fails_the_tables_script(tmp_path):
