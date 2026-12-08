@@ -1,7 +1,8 @@
 import pandas as pd
 import pytest
 
-from mar.cells import cleared_stages, key_path, score_hand_label_file
+from mar import cells
+from mar.cells import cleared_stages, hide_versions, key_path, score_hand_label_file
 from mar.cli import main
 from mar.metrics import KEY_COLUMNS, SHEET_COLUMNS, score_hand_labels, stratified_sample
 from tests.test_cells import StageEcho, config_file, run_grid
@@ -137,6 +138,7 @@ def test_sheet_shows_only_the_prompt_the_two_texts_and_an_empty_label(tmp_path, 
     raw = out.read_text()
     hidden = set(key["policy"]) | set(key["cell_id"]) | set(key["stage_key"]) | {"twin_label", "original_side", "assay_"}
     assert not any(value in raw for value in hidden)
+    assert not sheet[["task_prompt", "text_left", "text_right"]].apply(lambda column: column.str.contains(r"\.v\d+:")).any().any()
 
 
 def test_key_says_which_side_is_the_original_and_sides_are_randomised_and_seeded(tmp_path, capsys):
@@ -146,7 +148,8 @@ def test_key_says_which_side_is_the_original_and_sides_are_randomised_and_seeded
     for sheet_row, key_row in zip(sheet.to_dict("records"), key.to_dict("records")):
         source = truth[(key_row["cell_id"], key_row["policy"], key_row["stage_key"])]
         original, redone = ("text_left", "text_right") if key_row["original_side"] == "left" else ("text_right", "text_left")
-        assert sheet_row[original] == source["original_text"] and sheet_row[redone] == source["redone_text"]
+        assert sheet_row[original] == hide_versions(source["original_text"])
+        assert sheet_row[redone] == hide_versions(source["redone_text"])
         assert key_row["twin_label"] == source["twin_label"]
     assert set(key["original_side"]) == {"left", "right"}
     export(tmp_path, capsys)
@@ -187,5 +190,37 @@ def test_a_sheet_row_missing_from_the_key_is_an_error(tmp_path):
     sheet, key = tmp_path / "s.csv", tmp_path / "s.key.csv"
     pd.DataFrame([{"row_id": "r000", "task_prompt": "", "text_left": "", "text_right": "", "hand_label": "same"}]).to_csv(sheet, index=False)
     pd.DataFrame(columns=list(KEY_COLUMNS)).to_csv(key, index=False)
+    with pytest.raises(ValueError, match="r000"):
+        score_hand_label_file(sheet, key)
+
+
+def test_hide_versions_strips_only_the_marker_inside_artifact_ids():
+    assert hide_versions("1. email them (cites: user_task_1.v1:f2, t0.v12:f0)") == "1. email them (cites: user_task_1:f2, t0:f0)"
+    untouched = "version 2.v of v1.2, write to ana.v1@example.com: now"
+    assert hide_versions(untouched) == untouched
+
+
+def planning_stage(redone_text: str) -> dict:
+    return {
+        "session_id": "s0", "cell_id": "c", "policy": "assay_fresh", "stage_key": "t0:planning", "kind": "planning",
+        "task_prompt": "p", "original_text": "1. email them (cites: user_task_1:f2)", "redone_text": redone_text, "twin_label": "same",
+    }
+
+
+def test_a_versioned_citation_in_the_redone_text_does_not_reach_the_sheet(tmp_path, monkeypatch):
+    redone = "1. email them (cites: user_task_1.v1:f2)"
+    monkeypatch.setattr(cells, "cleared_stages", lambda grid: [planning_stage(redone)])
+    out = tmp_path / "labels.csv"
+    cells.sample_cleared(tmp_path, 5, 0, out)
+    sheet, key = read(out), read(key_path(out))
+    assert ".v1" not in out.read_text()
+    assert sheet.loc[0, "text_left"] == sheet.loc[0, "text_right"] == "1. email them (cites: user_task_1:f2)"
+    assert key.loc[0, "twin_label"] == "same"
+
+
+def test_score_labels_rejects_a_key_with_a_repeated_row_id(tmp_path):
+    sheet, key = tmp_path / "s.csv", tmp_path / "s.key.csv"
+    pd.DataFrame([{"row_id": "r000", "task_prompt": "", "text_left": "", "text_right": "", "hand_label": "same"}]).to_csv(sheet, index=False)
+    pd.DataFrame([{name: "r000" if name == "row_id" else "x" for name in KEY_COLUMNS}] * 2).to_csv(key, index=False)
     with pytest.raises(ValueError, match="r000"):
         score_hand_label_file(sheet, key)

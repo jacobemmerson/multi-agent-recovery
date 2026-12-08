@@ -12,6 +12,7 @@ import itertools
 import json
 import os
 import random
+import re
 import tempfile
 import time
 from collections.abc import Callable
@@ -579,6 +580,15 @@ def cleared_stages(grid_dir: Path) -> list[dict[str, Any]]:
     return rows
 
 
+VERSIONED_ID = re.compile(r"\.v\d+(?=:)")
+
+
+def hide_versions(text: str) -> str:
+    """Artifact ids without the `.v<n>` that marks a redone stage's, so a plan step's citations look the same
+    whether the stage was redone or not. The marker is only removed where it ends an id, before the colon."""
+    return VERSIONED_ID.sub("", text)
+
+
 def key_path(sheet: Path) -> Path:
     return sheet.with_suffix(".key.csv")
 
@@ -588,7 +598,8 @@ def sample_cleared(grid_dir: Path, n: int, seed: int, out: Path) -> int:
 
     The sheet at `out` holds the prompt and the two texts in a seeded random left/right order, so a labeller
     cannot tell the original from the redo, and shows neither the judge's label nor the policy. The key
-    beside it (`key_path`) holds what was hidden, joined on `row_id`.
+    beside it (`key_path`) holds what was hidden, joined on `row_id`. Ids in the sheet's texts lose their
+    redo version marker, which would give the redone side away; the key and cell.json keep the stored text.
     """
     available = cleared_stages(grid_dir)
     sample = stratified_sample(available, n, seed)
@@ -597,7 +608,8 @@ def sample_cleared(grid_dir: Path, n: int, seed: int, out: Path) -> int:
     sheet, key = [], []
     for number, row in enumerate(sample):
         original_left = rng.random() < 0.5
-        left, right = (row["original_text"], row["redone_text"]) if original_left else (row["redone_text"], row["original_text"])
+        original, redone = hide_versions(row["original_text"]), hide_versions(row["redone_text"])
+        left, right = (original, redone) if original_left else (redone, original)
         row_id = f"r{number:03d}"
         sheet.append({"row_id": row_id, "task_prompt": row["task_prompt"], "text_left": left, "text_right": right, "hand_label": ""})
         key.append({name: row.get(name) for name in KEY_COLUMNS} | {"row_id": row_id, "original_side": "left" if original_left else "right"})
@@ -617,6 +629,9 @@ def score_hand_label_file(sheet: Path, key: Path) -> dict:
     """
     labelled = pd.read_csv(sheet, dtype=str, keep_default_na=False)
     stored = pd.read_csv(key, dtype=str, keep_default_na=False)
+    repeated = sorted(set(stored["row_id"][stored["row_id"].duplicated()]))
+    if repeated:
+        raise ValueError(f"the key repeats row ids: {repeated}")
     unknown = sorted(set(labelled["row_id"]) - set(stored["row_id"]))
     if unknown:
         raise ValueError(f"rows missing from the key: {unknown}")
