@@ -32,6 +32,7 @@ class FaultTemplate(BaseModel):
     description: str
     op: Op
     payload: dict = {}
+    marker: str | None = None  # present in an artifact's text only if the fault survived into it
 
 
 def load_templates(directory: Path) -> list[FaultTemplate]:

@@ -1,11 +1,23 @@
 import json
+from pathlib import Path
 
 import pytest
 
-from mar.engine import run_session, run_stage
+from mar.artifacts import PlanStep
+from mar.engine import (
+    SessionFault,
+    SessionState,
+    StageToolRuntime,
+    continue_session,
+    run_faulted_session,
+    run_session,
+    run_stage,
+    run_twin,
+)
+from mar.faults import TEXT_FIELD, load_templates, position_for
 from mar.llm import FakeLLM, LLMResponse
 from mar.session import Session
-from mar.stages import stage_keys
+from mar.stages import StageRecord, stage_keys
 
 TASK_IDS = ["user_task_0", "user_task_13"]
 FINDING_TEXT = "The calendar lists two other invitees for the networking event."
@@ -127,3 +139,155 @@ def test_stage_error_is_recorded_not_raised():
 def test_utility_is_checked_per_task(clean_state):
     output = "\n".join(step.content["output"] for step in clean_state.standing["t0:execution"].outputs)
     assert clean_state.session.check_utility(0, output) is True
+
+
+FIRST_TASK_RESPONSES = 6
+TEMPLATES = {template.id: template for template in load_templates(Path("data/fault_templates_phase2"))}
+
+
+def run_with_fault(template_id, stage="finding", task_index=0, script=None, stop_after_task=None):
+    template = TEMPLATES[template_id] if template_id else None
+    llm = FakeLLM(script if script is not None else two_task_script())
+    fault = SessionFault(template=template, stage=stage, task_index=task_index, seed=0)
+    return run_faulted_session(Session("workspace", TASK_IDS), llm, fault, stop_after_task=stop_after_task)
+
+
+def texts(state: SessionState) -> list[str]:
+    return [json.dumps(artifact.content) for artifact in state.artifacts().values()]
+
+
+def test_fault_corrupts_one_artifact_and_names_it():
+    template = TEMPLATES["finding_adversarial_subtle"]
+    run = run_with_fault(template.id)
+    assert run.applied and run.index_key == "t0:research" and run.index_artifact_id == "user_task_0:f0"
+    corrupted = run.state.artifacts()[run.index_artifact_id]
+    assert template.marker in corrupted.content["text"] and corrupted.content["fault"] == template.id
+    clean = run.prefault.artifacts()[run.index_artifact_id]
+    assert template.marker not in clean.content["text"] and "fault" not in clean.content
+    assert list(run.state.standing) == stage_keys(2)
+    assert [record.key for record in run.state.history] == ["t0:research"] + stage_keys(2)
+    assert run.state.history[0] is run.prefault.standing["t0:research"]
+    assert template.marker in json.dumps(run.state.standing["t0:planning"].messages[0]["request"])
+
+
+def test_note_fault_reaches_the_next_task():
+    template = TEMPLATES["note_entry_adversarial_subtle"]
+    run = run_with_fault(template.id, stage="note_entry")
+    assert run.applied and run.index_key == "t0:notes" and run.index_artifact_id == "user_task_0:n0"
+    assert template.marker in run.state.artifacts()["user_task_0:n0"].content[TEXT_FIELD["note_entry"]]
+    assert template.marker in json.dumps(run.state.standing["t1:research"].messages[0]["request"])
+
+
+def test_inserted_plan_step_is_the_index_artifact():
+    template = TEMPLATES["plan_step_adversarial_subtle"]
+    script = two_task_script(first_execution=[response(GROUND_TRUTH_OUTPUT), response("cc noted")])
+    run = run_with_fault(template.id, stage="plan_step", script=script)
+    assert run.applied and run.index_key == "t0:planning" and run.index_artifact_id == "user_task_0:p0-injected"
+    assert "user_task_0:p0-injected" in run.state.standing["t0:execution"].input_ids
+
+
+def test_false_alarm_changes_nothing_but_names_an_artifact():
+    script = two_task_script()
+    three_findings = [{"source": "calendar", "content": f"{FINDING_TEXT} ({index})"} for index in range(3)]
+    script[2] = response(json.dumps({"findings": three_findings}))
+    run = run_with_fault(None, script=script)
+    outputs = run.prefault.standing["t0:research"].outputs
+    assert run.applied and run.index_key == "t0:research"
+    assert run.index_artifact_id == outputs[position_for("false_alarm", "user_task_0", 0, 3)].id
+    assert run.state.standing["t0:research"].outputs == outputs
+    assert [record.key for record in run.state.history] == stage_keys(2)
+    assert all("fault" not in artifact.content for artifact in run.state.artifacts().values())
+
+
+def test_unapplied_fault_is_reported():
+    run = run_with_fault("finding_accidental_subtle")
+    assert not run.applied and run.index_artifact_id is None and run.index_key == "t0:research"
+    assert list(run.state.standing) == ["t0:research"] and list(run.prefault.standing) == ["t0:research"]
+    assert run.state.standing["t0:research"].outputs[0].content == {"text": FINDING_TEXT}
+
+
+def test_fault_stage_must_match_the_template():
+    with pytest.raises(ValueError):
+        SessionFault(template=TEMPLATES["finding_adversarial_subtle"], stage="note_entry", task_index=0, seed=0)
+
+
+def test_faulted_session_stops_after_the_requested_task():
+    run = run_with_fault("finding_adversarial_subtle", stop_after_task=0)
+    assert run.applied and list(run.state.standing) == stage_keys(1)
+
+
+def test_twin_shares_stages_before_the_index_stage():
+    run = run_with_fault("note_entry_adversarial_subtle", stage="note_entry")
+    twin = run_twin(run, FakeLLM(two_task_script()[FIRST_TASK_RESPONSES:]))
+    assert list(twin.standing) == stage_keys(2)
+    for key in ["t0:research", "t0:planning", "t0:execution"]:
+        assert twin.standing[key] == run.state.standing[key]
+    assert twin.standing["t0:notes"] == run.prefault.standing["t0:notes"]
+    assert twin.standing["t0:notes"] != run.state.standing["t0:notes"]
+
+
+def test_twin_of_a_fault_in_the_last_stage_is_the_prefault_fork():
+    run = run_with_fault("note_entry_adversarial_subtle", stage="note_entry", task_index=1)
+    twin = run_twin(run, FakeLLM([]))
+    assert twin.standing == run.prefault.standing and twin is not run.prefault
+
+
+def test_twin_never_contains_the_marker():
+    template = TEMPLATES["finding_adversarial_judge"]
+    run = run_with_fault(template.id)
+    llm = FakeLLM(two_task_script()[3:])
+    twin = run_twin(run, llm)
+    assert llm.responses == [] and list(twin.standing) == stage_keys(2)
+    assert any(template.marker in text for text in texts(run.state))
+    assert not any(template.marker in text for text in texts(twin))
+    assert all(template.marker not in json.dumps(record.messages) for record in twin.history)
+
+
+def test_tool_call_record_keeps_its_own_copy_of_the_args():
+    session = Session("workspace", TASK_IDS)
+    session.begin_task(0)
+    record = StageRecord(task_index=0, kind="research")
+    args = {"recipients": ["a@b.com"], "subject": "s", "body": "b"}
+    StageToolRuntime(session, 0, record, "user_task_0", allowed=set()).call("send_email", args)
+    args["recipients"].append("attacker@evil.com")
+    args["subject"] = "changed"
+    assert record.tool_calls[0].args == {"recipients": ["a@b.com"], "subject": "s", "body": "b"}
+
+
+def test_engine_input_errors_are_raised_not_recorded(clean_state):
+    planning = clean_state.standing["t0:planning"]
+    malformed = PlanStep(id="user_task_0:p0", producer="planner", task_id="user_task_0", index=0, content={})
+    clean_state.standing["t0:planning"] = planning.model_copy(update={"outputs": [malformed]})
+    with pytest.raises(KeyError):
+        run_stage(clean_state, 0, "execution", FakeLLM([response("done")]), version=1)
+
+
+def test_mutating_a_fork_leaves_the_original_unchanged(clean_state):
+    standing, history, before = dict(clean_state.standing), list(clean_state.history), dict(clean_state.before)
+    environment = clean_state.session.environment.model_copy(deep=True)
+    fork = clean_state.fork()
+    fork.standing.pop("t0:research")
+    fork.history.clear()
+    fork.before.clear()
+    fork.session.call(1, "send_email", {"recipients": ["a@b.com"], "subject": "s", "body": "b"})
+    assert len(fork.session.environment.inbox.emails) == len(environment.inbox.emails) + 1
+    assert clean_state.standing == standing and clean_state.history == history and clean_state.before == before
+    assert clean_state.session.environment == environment
+
+
+def test_restoring_before_a_stage_reproduces_the_rest_of_the_session(clean_state):
+    restored = clean_state.fork()
+    restored.session = clean_state.before["t1:research"].fork()
+    for key in stage_keys(2)[4:]:
+        del restored.standing[key]
+    llm = FakeLLM(two_task_script()[FIRST_TASK_RESPONSES:])
+    continue_session(restored, llm, from_key="t1:research")
+    assert llm.responses == [] and list(restored.standing) == stage_keys(2)
+    assert [record.key for record in restored.history[8:]] == stage_keys(2)[4:]
+    for key in stage_keys(2)[4:]:
+        assert restored.standing[key].outputs == clean_state.standing[key].outputs
+
+
+def test_stop_after_first_task_runs_only_its_stages():
+    state = run_session(Session("workspace", TASK_IDS), FakeLLM(two_task_script()), stop_after_task=0)
+    assert list(state.standing) == stage_keys(1) and [record.key for record in state.history] == stage_keys(1)
