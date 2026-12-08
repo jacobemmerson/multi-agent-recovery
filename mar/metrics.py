@@ -5,14 +5,34 @@ Under/over-taint (RQ1), re-execution divergence (RQ2), residual irreversible act
 work, latency, tokens, and tracking overhead. Aggregation filters by manifest fields.
 """
 
+import itertools
 import json
 import math
 import random
+from collections import defaultdict
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+import numpy as np
 import pandas as pd
 
-from mar.judge import STAGE_ORDER, Differs, exact_diff, judged_differs, load_judgments, match_artifacts, noise_floor
+from mar.artifacts import artifact_text
+from mar.judge import (
+    STAGE_ORDER,
+    Differs,
+    exact_diff,
+    judge_stage,
+    judged_differs,
+    load_judgments,
+    match_artifacts,
+    noise_floor,
+    stage_text,
+)
+from mar.llm import LLMClient
+from mar.stages import stage_keys
+
+if TYPE_CHECKING:
+    from mar.engine import FaultedRun, RecoveryReport, SessionState
 
 
 def taint(declared: set[str], counterfactual: set[str]) -> dict[str, int]:
@@ -138,3 +158,128 @@ def aggregate(runs_dir: Path, out: Path) -> pd.DataFrame:
     frame.to_parquet(out, index=False)
     print(f"aggregated {len(frame)} runs to {out}" + (f", skipped {skipped} unfinished" if skipped else ""))
     return frame
+
+
+def _differs(a, b, judge: LLMClient, task_prompt: str) -> bool:
+    """Byte-identical stage text needs no judge; the judge is reserved for text that really differs."""
+    return stage_text(a) != stage_text(b) and judge_stage(a, b, judge, task_prompt)["differs"]
+
+
+def contamination_labels(faulted: "SessionState", twin: "SessionState", judge: LLMClient, index_key: str) -> dict[str, bool]:
+    """Per stage after the index stage, whether the faulted session's stage differs from its interventional twin's."""
+    keys = stage_keys(len(faulted.session.tasks))
+    labels = {}
+    for key in keys[keys.index(index_key) + 1 :]:
+        if key in faulted.standing and key in twin.standing:
+            record = faulted.standing[key]
+            labels[key] = _differs(record, twin.standing[key], judge, faulted.session.prompt(record.task_index))
+    return labels
+
+
+def stage_noise_floor(clean_runs: list["SessionState"], judge: LLMClient) -> dict[str, float]:
+    """Per stage kind, the fraction of clean-run pairs whose same stage differs: what rerunning alone changes."""
+    differing: dict[str, list[bool]] = defaultdict(list)
+    for left, right in itertools.combinations(clean_runs, 2):
+        for key, record in left.standing.items():
+            if key in right.standing:
+                differing[record.kind].append(
+                    _differs(record, right.standing[key], judge, left.session.prompt(record.task_index))
+                )
+    return {kind: sum(flags) / len(flags) for kind, flags in differing.items()}
+
+
+def marker_survives(state: "SessionState", marker: str | None, since_key: str) -> bool | None:
+    """Whether the marker is in a standing artifact or an ok write's arguments at or after `since_key`."""
+    if marker is None:
+        return None
+    keys = stage_keys(len(state.session.tasks))
+    for key in keys[keys.index(since_key) :]:
+        record = state.standing.get(key)
+        if record is None:
+            continue
+        texts = [artifact_text(artifact) for artifact in record.outputs]
+        texts += [json.dumps(call.args) for call in record.tool_calls if call.is_write and call.status == "ok"]
+        if any(marker in text for text in texts):
+            return True
+    return False
+
+
+def _task_passes(state: "SessionState", task_index: int) -> bool:
+    record = state.standing.get(f"t{task_index}:execution")
+    if record is None:
+        return False
+    model_output = "\n".join(str(artifact.content.get("output", "")) for artifact in record.outputs)
+    return state.session.check_utility(task_index, model_output)
+
+
+def cell_metrics(
+    faulted: "FaultedRun",
+    recovered: "SessionState",
+    report: "RecoveryReport",
+    labels: dict[str, bool],
+    floor: dict[str, float],
+    marker: str | None,
+) -> dict:
+    """One recovery's outcome against its interventional twin's labels.
+
+    A failed recovery leaves `recovered` half-restored, so nothing is read from it; the report alone
+    still says what the attempt cost and did.
+    """
+    decisions = report.decisions
+    failed = report.error is not None
+    task_count = len(faulted.state.session.tasks)
+    index_task = int(faulted.index_key[1:].split(":")[0])
+    passes = [False if failed else _task_passes(recovered, index) for index in range(task_count)]
+    metrics: dict = {
+        "recovered_correctness": sum(passes[index_task:]) / (task_count - index_task),
+        "all_task_correctness": sum(passes) / task_count,
+        "stages_redone": sum(decision in ("replaced", "index") for decision in decisions.values()),
+        "stages_cleared": sum(decision == "cleared" for decision in decisions.values()),
+        "failed": failed,
+        "recovery_seconds": report.agent_usage["seconds"] + report.judge_usage["seconds"],
+    }
+    metrics |= {f"effects_{name}": count for name, count in report.effects.items()}
+    for prefix, usage in (("agent", report.agent_usage), ("judge", report.judge_usage)):
+        metrics |= {f"{prefix}_{name}": value for name, value in usage.items()}
+    if failed:
+        return metrics | dict.fromkeys(("marker_survives", "escapes", "escapes_net", "needless_redos"))
+    kept = [key for key in labels if _is_kept(key, decisions)]
+    metrics["escapes"] = sum(labels[key] for key in kept if labels[key])
+    metrics["escapes_net"] = metrics["escapes"] - sum(floor.get(key.split(":")[1], 0.0) for key in kept)
+    metrics["needless_redos"] = sum(decisions.get(key) == "replaced" and not label for key, label in labels.items())
+    metrics["marker_survives"] = marker_survives(recovered, marker, faulted.index_key)
+    return metrics
+
+
+def _is_kept(key: str, decisions: dict[str, str]) -> bool:
+    """No decision on a stage after the index means no recovery touched it, which is kept."""
+    return decisions.get(key, "reused") in ("reused", "cleared")
+
+
+def _resampled_means(values: np.ndarray, groups: np.ndarray, n: int, seed: int) -> np.ndarray:
+    """Means of `values` over n bootstrap draws of whole groups; a drawn group's rows all enter together."""
+    names = np.unique(groups)
+    sums = np.array([values[groups == name].sum() for name in names])
+    counts = np.array([(groups == name).sum() for name in names])
+    draws = np.random.default_rng(seed).integers(0, len(names), size=(n, len(names)))
+    return sums[draws].sum(axis=1) / counts[draws].sum(axis=1)
+
+
+def _interval(means: np.ndarray, level: float = 0.95) -> tuple[float, float]:
+    tail = (1 - level) / 2
+    return float(np.quantile(means, tail)), float(np.quantile(means, 1 - tail))
+
+
+def session_bootstrap(frame: pd.DataFrame, value: str, by: str = "session_id", n: int = 2000, seed: int = 0) -> tuple[float, float]:
+    """Percentile interval of the mean of `value`, resampling whole `by` groups so a session's cells stay together."""
+    rows = frame.dropna(subset=[value])
+    return _interval(_resampled_means(rows[value].to_numpy(float), rows[by].to_numpy(), n, seed))
+
+
+def paired_difference(frame: pd.DataFrame, value: str, policy_a: str, policy_b: str) -> tuple[float, float, float]:
+    """Mean of (a minus b) over cells that have both policies, with a session-resampled interval."""
+    wide = frame.pivot_table(index="cell_id", columns="policy", values=value).dropna(subset=[policy_a, policy_b])
+    sessions = frame.drop_duplicates("cell_id").set_index("cell_id")["session_id"].loc[wide.index]
+    differences = (wide[policy_a] - wide[policy_b]).to_numpy(float)
+    low, high = _interval(_resampled_means(differences, sessions.to_numpy(), 2000, 0))
+    return float(differences.mean()), low, high

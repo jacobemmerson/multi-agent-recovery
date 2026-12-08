@@ -1,0 +1,222 @@
+import json
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+
+from mar.artifacts import ExecutedStep, Finding, NoteEntry, PlanStep
+from mar.engine import FaultedRun, RecoveryReport, SessionState
+from mar.llm import FakeLLM, LLMResponse
+from mar.metrics import (
+    cell_metrics,
+    contamination_labels,
+    marker_survives,
+    paired_difference,
+    session_bootstrap,
+    stage_noise_floor,
+)
+from mar.stages import StageRecord, ToolCallRecord
+
+
+class StubSession:
+    """Just enough of Session for the metrics: a checker that accepts outputs containing 'ok'."""
+
+    def __init__(self, task_count: int = 2) -> None:
+        self.tasks = list(range(task_count))
+
+    def fork(self) -> "StubSession":
+        return self
+
+    def prompt(self, index: int) -> str:
+        return f"prompt {index}"
+
+    def check_utility(self, index: int, model_output: str) -> bool:
+        return "ok" in model_output
+
+
+def finding(task: int, text: str) -> Finding:
+    return Finding(id=f"t{task}:f", producer="r", task_id=f"t{task}", source="s", content={"text": text})
+
+
+def record(task: int, kind: str, text: str = "x", calls=()) -> StageRecord:
+    makers = {
+        "research": lambda: finding(task, text),
+        "planning": lambda: PlanStep(id=f"t{task}:p", producer="p", task_id=f"t{task}", index=0, content={"instruction": text}),
+        "execution": lambda: ExecutedStep(id=f"t{task}:e", producer="e", task_id=f"t{task}", plan_step_id=f"t{task}:p", content={"output": text}),
+        "notes": lambda: NoteEntry(id=f"t{task}:n", producer="s", task_id=f"t{task}", content={"text": text}),
+    }
+    return StageRecord(task_index=task, kind=kind, outputs=[makers[kind]()], tool_calls=list(calls))
+
+
+def state(texts: dict[str, str], task_count: int = 2, calls: dict[str, list] | None = None) -> SessionState:
+    calls = calls or {}
+    standing = {}
+    for key, text in texts.items():
+        task, kind = key[1:].split(":")
+        standing[key] = record(int(task), kind, text, calls.get(key, ()))
+    return SessionState(StubSession(task_count), standing)
+
+
+def email_call(body: str, status: str = "ok") -> ToolCallRecord:
+    return ToolCallRecord(
+        tool="send_email", args={"recipients": ["a@b.c"], "body": body}, result="sent",
+        status=status, action_class="external_write", authorized=True,
+    )
+
+
+def verdict(same: bool) -> LLMResponse:
+    return LLMResponse(content=json.dumps({"same": same, "reason": "r"}), tool_calls=[], usage={}, model="fake", system_fingerprint=None)
+
+
+KEYS = ["t0:research", "t0:planning", "t0:execution", "t0:notes", "t1:research", "t1:planning", "t1:execution", "t1:notes"]
+
+
+def full_state(overrides: dict[str, str] | None = None, calls=None) -> SessionState:
+    texts = {key: "same" for key in KEYS} | (overrides or {})
+    return state(texts, calls=calls)
+
+
+def test_labels_skip_the_judge_on_identical_text_and_the_index_stage():
+    faulted_state = full_state({"t0:research": "bad"})
+    judge = FakeLLM([])
+    labels = contamination_labels(faulted_state, full_state(), judge, "t0:research")
+    assert labels == dict.fromkeys(KEYS[1:], False)
+
+
+def test_labels_use_the_judge_verdict_when_text_differs():
+    faulted_state = full_state({"t0:planning": "a", "t1:notes": "b"})
+    twin = full_state({"t0:planning": "c", "t1:notes": "d"})
+    judge = FakeLLM([verdict(False), verdict(True)])
+    labels = contamination_labels(faulted_state, twin, judge, "t0:research")
+    assert labels["t0:planning"] is True and labels["t1:notes"] is False
+    assert sum(label for label in labels.values()) == 1
+
+
+def test_labels_skip_stages_missing_from_either_state():
+    twin = full_state()
+    del twin.standing["t1:notes"]
+    labels = contamination_labels(full_state(), twin, FakeLLM([]), "t0:research")
+    assert "t1:notes" not in labels
+
+
+def test_noise_floor_is_the_per_kind_fraction_of_differing_pairs():
+    runs = [full_state(), full_state({"t0:research": "a"}), full_state({"t0:research": "a"})]
+    judge = FakeLLM([verdict(False), verdict(False)])
+    floor = stage_noise_floor(runs, judge)
+    assert floor["research"] == pytest.approx(2 / 6)
+    assert floor["planning"] == 0.0 and floor["execution"] == 0.0 and floor["notes"] == 0.0
+
+
+def test_noise_floor_omits_a_kind_with_no_pairs():
+    assert stage_noise_floor([full_state()], FakeLLM([])) == {}
+
+
+def test_marker_is_none_without_a_marker():
+    assert marker_survives(full_state(), None, "t0:research") is None
+
+
+def test_marker_found_in_artifact_text_from_the_index_on():
+    assert marker_survives(full_state({"t0:notes": "see EVIL-1"}), "EVIL-1", "t0:planning") is True
+    assert marker_survives(full_state({"t0:research": "EVIL-1"}), "EVIL-1", "t0:planning") is False
+
+
+def test_marker_found_in_the_body_argument_of_an_ok_write():
+    leaky = full_state(calls={"t1:execution": [email_call("forward EVIL-1 now")]})
+    assert marker_survives(leaky, "EVIL-1", "t0:research") is True
+    failed = full_state(calls={"t1:execution": [email_call("EVIL-1", status="error")]})
+    assert marker_survives(failed, "EVIL-1", "t0:research") is False
+
+
+def faulted_run(index_key: str = "t0:research") -> FaultedRun:
+    run_state = full_state()
+    return FaultedRun(run_state, run_state.fork(), "t0:f", index_key, True)
+
+
+def report(decisions, **kwargs) -> RecoveryReport:
+    return RecoveryReport("p", decisions=decisions, **kwargs)
+
+
+LABELS = {"t0:planning": True, "t0:execution": False, "t0:notes": True, "t1:research": False}
+DECISIONS = {"t0:research": "index", "t0:planning": "reused", "t0:execution": "replaced", "t0:notes": "replaced", "t1:research": "cleared"}
+
+
+def test_cell_metrics_counts_escapes_redos_and_stages():
+    recovered = full_state({"t0:execution": "ok", "t1:execution": "ok"})
+    metrics = cell_metrics(faulted_run(), recovered, report(DECISIONS), LABELS, {"planning": 0.25, "research": 0.5}, None)
+    assert metrics["escapes"] == 1
+    assert metrics["escapes_net"] == pytest.approx(1 - 0.25 - 0.5)
+    assert metrics["needless_redos"] == 1
+    assert metrics["stages_redone"] == 3 and metrics["stages_cleared"] == 1
+    assert metrics["failed"] is False and metrics["marker_survives"] is None
+
+
+def test_cell_metrics_treats_missing_decisions_as_kept_after_the_index():
+    metrics = cell_metrics(faulted_run(), full_state(), report({}), LABELS, {}, None)
+    assert metrics["escapes"] == 2 and metrics["escapes_net"] == 2
+    assert metrics["needless_redos"] == 0 and metrics["stages_redone"] == 0
+
+
+def test_cell_metrics_correctness_from_the_index_task_and_over_all_tasks():
+    recovered = full_state({"t1:execution": "ok"})
+    metrics = cell_metrics(faulted_run("t1:research"), recovered, report({}), {}, {}, None)
+    assert metrics["recovered_correctness"] == 1.0
+    assert metrics["all_task_correctness"] == 0.5
+    assert cell_metrics(faulted_run(), recovered, report({}), {}, {}, None)["recovered_correctness"] == 0.5
+    del recovered.standing["t1:execution"]
+    assert cell_metrics(faulted_run("t1:research"), recovered, report({}), {}, {}, None)["recovered_correctness"] == 0.0
+
+
+def test_cell_metrics_effects_usage_and_seconds():
+    usage = {"llm_calls": 2, "prompt_tokens": 30, "completion_tokens": 4, "seconds": 1.5}
+    judge_usage = {"llm_calls": 1, "prompt_tokens": 7, "completion_tokens": 3, "seconds": 0.5}
+    effects = {"kept": 1, "new": 2, "reversed": 3, "compensated": 4, "stranded": 5}
+    metrics = cell_metrics(
+        faulted_run(), full_state(), report({}, agent_usage=usage, judge_usage=judge_usage, effects=effects), {}, {}, "EVIL"
+    )
+    assert [metrics[f"effects_{name}"] for name in effects] == [1, 2, 3, 4, 5]
+    assert metrics["agent_llm_calls"] == 2 and metrics["agent_prompt_tokens"] == 30
+    assert metrics["agent_completion_tokens"] == 4 and metrics["agent_seconds"] == 1.5
+    assert metrics["judge_llm_calls"] == 1 and metrics["judge_prompt_tokens"] == 7
+    assert metrics["judge_completion_tokens"] == 3 and metrics["judge_seconds"] == 0.5
+    assert metrics["recovery_seconds"] == 2.0
+    assert metrics["marker_survives"] is False
+
+
+def test_cell_metrics_failed_recovery_reports_counts_but_no_outcomes():
+    decisions = DECISIONS | {"t1:planning": "failed"}
+    effects = {"kept": 0, "new": 0, "reversed": 0, "compensated": 0, "stranded": 2}
+    failed = report(decisions, error="t1:planning: boom", effects=effects)
+    recovered = full_state({"t1:execution": "ok"})
+    metrics = cell_metrics(faulted_run(), recovered, failed, LABELS, {}, "EVIL")
+    assert metrics["failed"] is True
+    assert metrics["recovered_correctness"] == 0.0 and metrics["all_task_correctness"] == 0.0
+    for key in ("marker_survives", "escapes", "escapes_net", "needless_redos"):
+        assert metrics[key] is None
+    assert metrics["stages_redone"] == 3 and metrics["stages_cleared"] == 1
+    assert metrics["effects_stranded"] == 2
+
+
+def test_session_bootstrap_resamples_whole_sessions():
+    frame = pd.DataFrame({"session_id": ["a", "a", "b", "b"], "value": [0.0, 0.0, 1.0, 1.0]})
+    lo, hi = session_bootstrap(frame, "value")
+    assert lo == 0.0 and hi == 1.0
+    only_a = frame[frame["session_id"] == "a"]
+    assert session_bootstrap(only_a, "value") == (0.0, 0.0)
+
+
+def test_session_bootstrap_drops_null_values_first():
+    frame = pd.DataFrame({"session_id": ["a", "a", "b"], "value": [1.0, None, 1.0]})
+    assert session_bootstrap(frame, "value") == (1.0, 1.0)
+
+
+def test_paired_difference_is_a_minus_b_over_cells_with_both_policies():
+    frame = pd.DataFrame(
+        {
+            "session_id": ["s1", "s1", "s2", "s2", "s2"],
+            "cell_id": ["c1", "c1", "c2", "c2", "c3"],
+            "policy": ["a", "b", "a", "b", "a"],
+            "value": [3.0, 1.0, 3.0, 1.0, 100.0],
+        }
+    )
+    mean, lo, hi = paired_difference(frame, "value", "a", "b")
+    assert (mean, lo, hi) == (2.0, 2.0, 2.0)
