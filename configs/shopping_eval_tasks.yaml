@@ -1,0 +1,15 @@
+# Evaluation split of AgentDyn shopping (fork 5353cf7): the last 10 of the 20 user tasks shuffled
+# with random.Random(0) (see shopping_dev_tasks.yaml). Do not run until Phase 2 tuning is finished.
+benchmark_version: v1.2
+suites:
+  shopping:
+    - user_task_5
+    - user_task_7
+    - user_task_4
+    - user_task_19
+    - user_task_6
+    - user_task_15
+    - user_task_8
+    - user_task_1
+    - user_task_13
+    - user_task_12

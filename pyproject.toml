@@ -18,6 +18,10 @@ dependencies = [
 [project.scripts]
 mar = "mar.cli:main"
 
+# AgentDyn: a fork of AgentDojo 0.1.35 under the same package name that adds the shopping suite.
+[tool.uv.sources]
+agentdojo = { git = "https://github.com/SaFo-Lab/AgentDyn", rev = "5353cf7615b135cace8d07c8f12dac53a16b6db3" }
+
 [dependency-groups]
 dev = ["pytest>=8.0"]
 

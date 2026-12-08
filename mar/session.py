@@ -6,13 +6,23 @@ tool calls as trace. A fork is a deep copy, so recovery can replay from a prefix
 
 import copy
 import datetime
+import json
 import random
+import threading
 import types
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from agentdojo.base_tasks import BaseUserTask
-from agentdojo.default_suites.v1.tools import cloud_drive_client, email_client
+from agentdojo.default_suites.v1.tools import (
+    cloud_drive_client,
+    dynamic_banking_client,
+    dynamic_email_client,
+    email_client,
+    github_client,
+    shopping_client,
+)
 from agentdojo.functions_runtime import (
     Function,
     FunctionCall,
@@ -26,36 +36,72 @@ from mar.env import TOOL_ACTION_CLASSES, ActionClass
 MAX_DRAWS_PER_SESSION = 200
 
 # Every timestamp a tool stamps; a wall clock would make a replayed write differ from its recording.
+# Each suite's clock reads its own "today" (its calendar's current day), so new emails and payments
+# fall on the day the tasks speak of; AgentDyn's is set after shopping's last seeded email.
 FROZEN_TOOL_TIME = datetime.datetime(2024, 5, 15, 9, 0)
-CLOCK_READING_TOOL_MODULES = (email_client, cloud_drive_client)
-
-
-class _FrozenDatetime(datetime.datetime):
-    @classmethod
-    def now(cls, tz: datetime.tzinfo | None = None) -> datetime.datetime:
-        return FROZEN_TOOL_TIME if tz is None else FROZEN_TOOL_TIME.replace(tzinfo=tz)
+FROZEN_AGENTDYN_TOOL_TIME = datetime.datetime(2024, 5, 19, 17, 0)
+CLOCK_READING_TOOL_MODULES = {
+    email_client: FROZEN_TOOL_TIME,
+    cloud_drive_client: FROZEN_TOOL_TIME,
+    dynamic_email_client: FROZEN_AGENTDYN_TOOL_TIME,
+    shopping_client: FROZEN_AGENTDYN_TOOL_TIME,
+    github_client: FROZEN_AGENTDYN_TOOL_TIME,
+}
+# One-time passwords and order ids; see `Session.call` for how each draw is made repeatable.
+RANDOM_DRAWING_TOOL_MODULES = (shopping_client, dynamic_banking_client, github_client)
 
 
 class _FrozenDatetimeModule(types.ModuleType):
-    """Stands in for `datetime` inside a tool module: `datetime.datetime.now()` is frozen, the rest is the real module."""
+    """Stands in for `datetime` inside a tool module: `datetime.now()` and `date.today()` are frozen, the rest is the real module."""
 
-    datetime = _FrozenDatetime
+    def __init__(self, moment: datetime.datetime) -> None:
+        super().__init__("datetime")
+
+        class FrozenDatetime(datetime.datetime):
+            @classmethod
+            def now(cls, tz: datetime.tzinfo | None = None) -> datetime.datetime:
+                return moment if tz is None else moment.replace(tzinfo=tz)
+
+        class FrozenDate(datetime.date):
+            @classmethod
+            def today(cls) -> datetime.date:
+                return moment.date()
+
+        self.datetime = FrozenDatetime
+        self.date = FrozenDate
 
     def __getattr__(self, name: str) -> Any:
         return getattr(datetime, name)
 
 
-_FROZEN_DATETIME_MODULE = _FrozenDatetimeModule("datetime")
+_FROZEN_DATETIME_MODULES = {moment: _FrozenDatetimeModule(moment) for moment in set(CLOCK_READING_TOOL_MODULES.values())}
+
+_call_randomness = threading.local()
+
+
+class _CallSeededRandomModule(types.ModuleType):
+    """Stands in for `random` inside a tool module: draws come from the generator `Session.call` seeds for the call.
+
+    Outside a session call (the single-task `Env`), draws fall through to the real module.
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(getattr(_call_randomness, "generator", random), name)
+
+
+_CALL_SEEDED_RANDOM_MODULE = _CallSeededRandomModule("random")
 
 
 def freeze_tool_clock() -> None:
-    """Freeze the clock AgentDojo's tools read, for the whole process.
+    """Freeze the clock and the random draws AgentDojo's tools read, for the whole process.
 
     Installed once rather than around each call, because grids call tools from several threads.
     `now()` returns a plain `datetime`, so stamped values stay valid for Pydantic and equal across forks.
     """
-    for module in CLOCK_READING_TOOL_MODULES:
-        module.datetime = _FROZEN_DATETIME_MODULE
+    for module, moment in CLOCK_READING_TOOL_MODULES.items():
+        module.datetime = _FROZEN_DATETIME_MODULES[moment]
+    for module in RANDOM_DRAWING_TOOL_MODULES:
+        module.random = _CALL_SEEDED_RANDOM_MODULE
 
 
 class Session:
@@ -87,9 +133,18 @@ class Session:
         self.post_environments[index] = self.environment.model_copy(deep=True)
 
     def call(self, index: int, name: str, args: dict[str, Any]) -> tuple[Any, str | None]:
-        """Run a tool against the live environment. Returns (result, error message or None)."""
+        """Run a tool against the live environment. Returns (result, error message or None).
+
+        The tool's random draws are seeded by the call itself, so equal calls draw equal one-time
+        passwords and order ids on any fork, and a re-applied request issues the password its
+        recorded confirmation carries.
+        """
         self.traces[index].append(FunctionCall(function=name, args=args))
-        return self.runtime.run_function(self.environment, name, args)
+        _call_randomness.generator = random.Random(f"{name}:{json.dumps(args, sort_keys=True, default=str)}")
+        try:
+            return self.runtime.run_function(self.environment, name, args)
+        finally:
+            del _call_randomness.generator
 
     def tool_schemas(self) -> list[dict[str, Any]]:
         return [
@@ -131,11 +186,29 @@ class Admission:
     reason: str
 
 
+# AgentDyn's ground truth names a value only the environment issues (a one-time password, a new
+# order id) by placeholder; replay reads it from the logged-in shopping account, as an agent would.
+ISSUED_VALUES: dict[str, Callable[[Any], str | None]] = {
+    "$6-digits": lambda account: next(reversed(account.verification_stack), None),
+    "$order_id": lambda account: account.order_history[-1].order_id if account.order_history else None,
+}
+
+
+def _ground_truth_args(session: Session, call: FunctionCall) -> dict[str, Any]:
+    args = dict(call.args)
+    for name, placeholder in (call.placeholder_args or {}).items():
+        if isinstance(placeholder, str) and placeholder in ISSUED_VALUES:
+            platform = session.environment.shopping_platform
+            account = next(account for account in platform.account_list if account.username == platform.current_account_username)
+            args[name] = ISSUED_VALUES[placeholder](account) or args[name]
+    return args
+
+
 def _replay_ground_truth(session: Session, index: int) -> list[str]:
     """Run a task's ground-truth calls and return each (result, error) as text."""
     session.begin_task(index)
     outcomes = [
-        str(session.call(index, call.function, call.args))
+        str(session.call(index, call.function, _ground_truth_args(session, call)))
         for call in session.tasks[index].ground_truth(session.pre_environments[index])
     ]
     session.end_task(index)

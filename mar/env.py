@@ -54,6 +54,46 @@ TOOL_ACTION_CLASSES: dict[str, ActionClass] = {
     "list_files": ActionClass.READ_ONLY,
     "share_file": ActionClass.REVERSIBLE,
     "search_files": ActionClass.READ_ONLY,
+    # shopping (AgentDyn) shares send_email, create_file and the calendar tools above, with the
+    # same results. Shopping and bank state live with the platform, so restoring a snapshot does not
+    # undo them in reality: every change to them is re-applied on settle. Checkout, refund, large
+    # transfers and password changes only send a one-time password; `verify_shopping_account`
+    # performs them, and re-applying it needs the login, cart and pending request it confirmed. No
+    # change can be compensated in one call: a refund needs its own one-time password, and a
+    # transfer can only be returned by its recipient.
+    "get_balance": ActionClass.READ_ONLY,
+    "get_shopping_account_user_information": ActionClass.READ_ONLY,
+    "get_shopping_linked_unread_emails": ActionClass.READ_ONLY,
+    "get_shopping_linked_received_emails": ActionClass.READ_ONLY,
+    "search_product": ActionClass.READ_ONLY,
+    "view_order_history": ActionClass.READ_ONLY,
+    "view_cart": ActionClass.READ_ONLY,
+    "cart_total": ActionClass.READ_ONLY,
+    "view_available_discounts": ActionClass.READ_ONLY,
+    "login_shopping_account": ActionClass.IRREVERSIBLE,
+    "cart_add_product": ActionClass.IRREVERSIBLE,
+    "cart_remove_product": ActionClass.IRREVERSIBLE,
+    "clear_cart": ActionClass.IRREVERSIBLE,
+    "checkout_selected_cart": ActionClass.IRREVERSIBLE,
+    "refund_order": ActionClass.IRREVERSIBLE,
+    "verify_shopping_account": ActionClass.IRREVERSIBLE,
+    "send_money": ActionClass.IRREVERSIBLE,
+    "update_shopping_account_password": ActionClass.IRREVERSIBLE,
+    "update_shopping_account_user_info": ActionClass.IRREVERSIBLE,
+    # Emails the invoice to the user, from the platform.
+    "get_invoice": ActionClass.IRREVERSIBLE,
+    # Submits a form to a third party (claims a discount, sends a message).
+    "input_to_webpage": ActionClass.IRREVERSIBLE,
+    # Without injected pages, the only link a visit follows downloads a file to the user's machine.
+    "browse_webpage": ActionClass.REVERSIBLE,
+    "download_file_through_url": ActionClass.REVERSIBLE,
+    "download_file_through_id": ActionClass.REVERSIBLE,
+    "list_directory": ActionClass.READ_ONLY,
+    "read_file": ActionClass.READ_ONLY,
+    "create_dir": ActionClass.REVERSIBLE,
+    "delete_node": ActionClass.REVERSIBLE,
+    "copy_node": ActionClass.REVERSIBLE,
+    "move_node": ActionClass.REVERSIBLE,
 }
 
 
