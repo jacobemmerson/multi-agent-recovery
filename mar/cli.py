@@ -1,4 +1,5 @@
-"""Command line: `mar run <config>`, `mar judge`, `mar aggregate`, `mar day1`, `mar sessions`, `mar cells`."""
+"""Command line: `mar run <config>`, `mar judge`, `mar aggregate`, `mar day1`, `mar sessions`, `mar cells`,
+`mar notice-control`."""
 
 import argparse
 from pathlib import Path
@@ -52,8 +53,22 @@ def main(argv: list[str] | None = None) -> None:
     cells_aggregate.add_argument("--runs-dir", type=Path, required=True, help="the grid directory, runs/<name>")
     cells_aggregate.add_argument("--out", type=Path, required=True)
 
+    notice = sub.add_parser("notice-control", help="notice control on a grid's clean runs")
+    notice_run = notice.add_subparsers(dest="notice_command", required=True).add_parser(
+        "run", help="four arms on one stage per kind of each session's first clean run; not resumable"
+    )
+    notice_run.add_argument("config", type=Path)
+    notice_run.add_argument("--runs-dir", type=Path, required=True, help="the directory holding <grid name>/clean")
+    notice_run.add_argument("--seed", type=int, default=0, help="draws the input each notice names")
+    notice_run.add_argument("--workers", type=int, default=4, help="concurrent sessions")
+    notice_run.add_argument("--limit", type=int, help="only the first N (session, stage kind) pairs")
+    notice_run.add_argument("--out", type=Path, required=True)
+
     args = parser.parse_args(argv)
-    handlers = {"run": _run, "judge": _judge, "aggregate": _aggregate, "day1": _day1, "sessions": _compose, "cells": _cells}
+    handlers = {
+        "run": _run, "judge": _judge, "aggregate": _aggregate, "day1": _day1, "sessions": _compose, "cells": _cells,
+        "notice-control": _notice_control,
+    }
     handlers[args.command](args)
 
 
@@ -123,3 +138,9 @@ def _cells(args: argparse.Namespace) -> None:
         cells.run_grid(args.config, args.runs_dir, args.resume, workers=args.workers, limit=args.limit)
     else:
         cells.aggregate_cells(args.runs_dir, args.out)
+
+
+def _notice_control(args: argparse.Namespace) -> None:
+    from mar.cells import run_notice_control
+
+    run_notice_control(args.config, args.runs_dir, args.out, seed=args.seed, workers=args.workers, limit=args.limit)

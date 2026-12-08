@@ -26,7 +26,9 @@ from mar.engine import (
     SessionState,
     MeteredLLM,
     continue_session,
+    notice_control,
     recover,
+    replay,
     run_faulted_session,
     run_session,
     run_twin,
@@ -38,7 +40,7 @@ from mar.metrics import cell_metrics, cell_rows, contamination_labels, reinfecti
 from mar.recovery import SESSION_POLICIES
 from mar.run import build_manifest, run_jobs
 from mar.session import Session
-from mar.stages import StageRecord, stage_key
+from mar.stages import StageKind, StageRecord, stage_key
 
 FALSE_ALARM = "false_alarm"
 POSITION_SEED = 0
@@ -317,6 +319,28 @@ def _load_clean_run(path: Path, config: SessionGridConfig) -> SessionState:
     return SessionState(session, {record.key: record for record in records}, records)
 
 
+def load_clean_state(path: Path, config: SessionGridConfig) -> SessionState:
+    """A saved clean run rebuilt as the engine left it, environment and `before` forks included.
+
+    Clean runs are saved without environment snapshots, so each stage's recorded tool calls are replayed
+    on a fresh session in order, with the engine's task boundaries. The tool clock is frozen, so every
+    result must match the recorded one; a mismatch means the record cannot be trusted and raises.
+    """
+    data = json.loads(path.read_text())
+    state = SessionState(Session(config.suite, data["task_ids"], config.benchmark_version))
+    for record in map(StageRecord.model_validate, data["records"]):
+        state.before[record.key] = state.session.fork()
+        if record.kind == "research":
+            state.session.begin_task(record.task_index)
+        if not replay(state.session, record.task_index, record, compare=True):
+            raise ValueError(f"{path}: replaying {record.key} gave a tool result unlike the recorded one")
+        state.standing[record.key] = record
+        state.history.append(record)
+        if record.kind == "notes":
+            state.session.end_task(record.task_index)
+    return state
+
+
 def _mean_floor(session_floors: list[dict[str, float]]) -> dict[str, float]:
     """Per stage kind, the mean over sessions. Every session has `clean_runs` runs of the same stages, so
     each contributes the same number of pairs and this equals pooling the pairs of all sessions."""
@@ -485,4 +509,64 @@ def aggregate_cells(grid_dir: Path, out: Path) -> pd.DataFrame:
     unapplied = sum("error" not in cell and not cell["fault_applied"] for cell in loaded)
     applied = len(loaded) - errored - unapplied
     print(f"{len(loaded)} cells: applied {applied}, unapplied {unapplied}, errored {errored}; {len(frame)} rows to {out}")
+    return frame
+
+
+NOTICE_CONTROL_KINDS: tuple[StageKind, ...] = ("research", "planning", "notes")
+
+
+def _notice_control_key(state: SessionState, kind: StageKind) -> str | None:
+    """The stage of the last task of `kind` that ran without error and has inputs to name."""
+    for task_index in reversed(range(len(state.session.tasks))):
+        record = state.standing.get(stage_key(task_index, kind))
+        if record is not None and record.error is None and record.input_ids:
+            return record.key
+    return None
+
+
+def run_notice_control(
+    config_path: Path,
+    runs_dir: Path,
+    out: Path,
+    seed: int = 0,
+    workers: int = 4,
+    limit: int | None = None,
+    llm: LLMClient | None = None,
+    judge: LLMClient | None = None,
+) -> pd.DataFrame:
+    """The notice control on each session's first clean run of the grid, one stage per kind, as parquet.
+
+    `limit` keeps the first (session, kind) pairs. A session whose clean run is missing, from another
+    setup, or hit by an endpoint outage is skipped with a message. Not resumable: a rerun recomputes all.
+    """
+    config = load_session_grid(config_path)
+    grid_dir = runs_dir / config.name
+    pairs = [(session_id, kind) for session_id in load_sessions(config.sessions) for kind in NOTICE_CONTROL_KINDS]
+    pairs = pairs if limit is None else pairs[:limit]
+    kinds_by_session: dict[str, list[StageKind]] = {}
+    for session_id, kind in pairs:
+        kinds_by_session.setdefault(session_id, []).append(kind)
+    llm = llm or OpenAICompatibleClient.from_config(config.model)
+    judge = judge or OpenAICompatibleClient.from_config(config.judge_model)
+
+    def run_one(session_id: str) -> list[dict[str, Any]]:
+        path = _clean_run_path(grid_dir, session_id, 0)
+        if not _same_setup(path, _clean_manifest(session_id, 0, config), CLEAN_SETUP_FIELDS):
+            print(f"{session_id} skipped: its first clean run is missing or from another setup", flush=True)
+            return []
+        try:
+            clean = load_clean_state(path, config)
+            keys = [key for key in (_notice_control_key(clean, kind) for kind in kinds_by_session[session_id]) if key]
+            rows = [row for key in keys for row in notice_control(clean, key, llm, judge, seed)]
+        except (EndpointError, ValueError) as error:  # an outage, or a clean run whose replay did not match
+            print(f"{session_id} skipped: {type(error).__name__}: {error}", flush=True)
+            return []
+        print(f"{session_id} done: {', '.join(keys)}", flush=True)
+        return [{"session_id": session_id, "seed": seed} | row for row in rows]
+
+    rows = [row for session_rows in run_jobs(list(kinds_by_session), run_one, workers) for row in session_rows]
+    frame = pd.DataFrame(rows)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_parquet(out, index=False)
+    print(f"{len(frame)} rows to {out}", flush=True)
     return frame

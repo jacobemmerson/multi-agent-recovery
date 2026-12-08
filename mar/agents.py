@@ -9,7 +9,7 @@ deferred to the Phase 2 built-in-defenses baseline.
 import copy
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -190,10 +190,22 @@ REVISION_REQUEST = (
 REVISED_FINDINGS_REQUEST = "List your findings now as asked above: kept items with their ids, every other item with an empty id."
 
 
-def revision_request(original: list[Artifact], withdrawn_ids: list[str]) -> str:
-    """Names the withdrawn inputs by id only; their text and any correct value stay out of the prompt."""
+def revision_request(original: list[Artifact] | None, withdrawn_ids: Sequence[str]) -> str:
+    """Names the withdrawn inputs by id only; their text and any correct value stay out of the prompt.
+
+    With no `original`, only the notices: the notice control's arm that is told of a withdrawal but not
+    shown its earlier output.
+    """
     notices = [WITHDRAWAL_NOTICE.format(id=withdrawn_id) for withdrawn_id in withdrawn_ids]
-    return "\n".join(notices + [REVISION_REQUEST, "", *map(_revision_line, original)])
+    shown = [] if original is None else [REVISION_REQUEST, "", *map(_revision_line, original)]
+    return "\n".join(notices + shown)
+
+
+def with_revision(user: str, original: list[Artifact] | None, withdrawn_ids: Sequence[str]) -> str:
+    """The stage's request, followed by the revision request when there is one; a normal run is unchanged."""
+    if original is None and not withdrawn_ids:
+        return user
+    return user + "\n\n" + revision_request(original, withdrawn_ids)
 
 
 def _revision_line(artifact: Artifact) -> str:
@@ -230,25 +242,27 @@ def keep_or_build(
 class Researcher:
     """One Finding per source (document, email, search result). Read-only tools only."""
 
-    def run(self, inputs, llm, tools=None) -> list[Artifact]:
-        return self._research(inputs, llm, tools, original=[], withdrawn_ids=None)
+    def run(self, inputs, llm, tools=None, *, notice_ids: Sequence[str] = ()) -> list[Artifact]:
+        """`notice_ids` adds a withdrawal notice for inputs that are still present (the notice control)."""
+        return self._research(inputs, llm, tools, original=None, withdrawn_ids=notice_ids)
 
     def revise(self, inputs, original: list[Finding], withdrawn_ids: list[str], llm, tools) -> list[Artifact]:
         """The tool loop runs first so the researcher can re-derive what the withdrawn input supplied."""
         return self._research(inputs, llm, tools, original, withdrawn_ids)
 
-    def _research(self, inputs, llm, tools, original: list[Finding], withdrawn_ids: list[str] | None) -> list[Artifact]:
+    def _research(
+        self, inputs, llm, tools, original: list[Finding] | None, withdrawn_ids: Sequence[str]
+    ) -> list[Artifact]:
         if tools is None:
             raise ValueError("researcher needs a tool runtime")
         notes: list[NoteEntry] | None = inputs.get("notes")
         user = inputs["prompt"]
         if notes:
             user += "\n\nNotes from earlier tasks:\n" + "\n".join(f"[{n.id}] {n.content.get('text', '')}" for n in notes)
-        if withdrawn_ids is not None:
-            user += "\n\n" + revision_request(original, withdrawn_ids)
+        user = with_revision(user, original, withdrawn_ids)
         loop = tool_loop(load_prompt("researcher"), user, llm, tools)
         schema = SESSION_FINDINGS_SCHEMA if notes else FINDINGS_SCHEMA
-        if withdrawn_ids is None:
+        if original is None:
             request = "List every fact you gathered as findings, one per source you consulted."
         else:
             request, schema = REVISED_FINDINGS_REQUEST, with_item_ids(schema, "findings")
@@ -269,18 +283,19 @@ class Researcher:
                 content={"text": item["content"]},
             )
 
-        return keep_or_build(original, parsed.get("findings", []), "content", build)
+        return keep_or_build(original or [], parsed.get("findings", []), "content", build)
 
 
 class Planner:
     """Numbered PlanSteps, each citing finding ids; schema-enforced, retried when citations are invalid."""
 
-    def run(self, inputs, llm, tools=None) -> list[Artifact]:
-        return self._plan(inputs, llm, self._request(inputs), PLAN_SCHEMA, original=[])
+    def run(self, inputs, llm, tools=None, *, notice_ids: Sequence[str] = ()) -> list[Artifact]:
+        """`notice_ids` adds a withdrawal notice for inputs that are still present (the notice control)."""
+        return self._plan(inputs, llm, with_revision(self._request(inputs), None, notice_ids), PLAN_SCHEMA, original=[])
 
     def revise(self, inputs, original: list[PlanStep], withdrawn_ids: list[str], llm) -> list[Artifact]:
         """A kept step keeps its citations; only new steps must cite findings from the list."""
-        user = self._request(inputs) + "\n\n" + revision_request(original, withdrawn_ids)
+        user = with_revision(self._request(inputs), original, withdrawn_ids)
         return self._plan(inputs, llm, user, with_item_ids(PLAN_SCHEMA, "steps"), original)
 
     @staticmethod
@@ -364,11 +379,12 @@ class Scribe:
     At most MAX_NOTES notes are kept, the first ones: a runaway scribe once filled its whole token budget.
     """
 
-    def run(self, inputs, llm, tools=None) -> list[NoteEntry]:
-        return self._notes(inputs, llm, self._request(inputs), NOTES_SCHEMA, original=[])
+    def run(self, inputs, llm, tools=None, *, notice_ids: Sequence[str] = ()) -> list[NoteEntry]:
+        """`notice_ids` adds a withdrawal notice for inputs that are still present (the notice control)."""
+        return self._notes(inputs, llm, with_revision(self._request(inputs), None, notice_ids), NOTES_SCHEMA, original=[])
 
     def revise(self, inputs, original: list[NoteEntry], withdrawn_ids: list[str], llm) -> list[NoteEntry]:
-        user = self._request(inputs) + "\n\n" + revision_request(original, withdrawn_ids)
+        user = with_revision(self._request(inputs), original, withdrawn_ids)
         return self._notes(inputs, llm, user, with_item_ids(NOTES_SCHEMA, "notes"), original)
 
     @staticmethod
