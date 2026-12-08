@@ -328,20 +328,49 @@ def cell_metrics(
 
 WALL_CLOCK_FIELDS = ("recovery_wall_seconds", "continuation_wall_seconds")
 PER_TASK_FIELDS = ("task_passes", "task_redo_passes")
+FALSE_ALARM = "false_alarm"
+
+
+def _measured(cell: dict) -> bool:
+    return "error" not in cell and cell["fault_applied"]
+
+
+def matched_floor(cells: list[dict]) -> dict[str, float] | None:
+    """Per stage kind, the share of labelled stages marked contaminated over the measured false-alarm cells.
+
+    A false alarm injects nothing, so its labels compare two runs that share everything up to the index
+    stage: what rerunning from there alone changes. This is the noise floor matched to the labels, unlike
+    the clean-run floor, whose runs differ from the first stage. None when there is no false-alarm cell.
+    """
+    flags: dict[str, list[bool]] = defaultdict(list)
+    for cell in cells:
+        if _measured(cell) and cell["manifest"]["fault_id"] == FALSE_ALARM:
+            for key, label in cell["labels"].items():
+                flags[_split_key(key)[1]].append(label)
+    return {kind: sum(labels) / len(labels) for kind, labels in flags.items()} or None
+
+
+def _net_or_none(report: dict | None, labels: dict[str, bool], floor: dict[str, float] | None) -> float | None:
+    if report is None or floor is None:
+        return None
+    return net_escapes(labels, report["decisions"], report["error"], floor)
 
 
 def cell_rows(cells: list[dict], floor: dict[str, float] | None) -> pd.DataFrame:
     """One row per (cell, policy) of every finished cell whose fault applied.
 
-    `escapes_net` is netted here against `floor`, the grid's floor per stage kind, so every row uses the
-    same floor; with no floor (None) it is null. A policy that raised keeps its row, with its `error` and
-    no metrics, so the pairing stays visible. `reveal_after` is text because it mixes task counts with "end".
-    The per-task pass lists stay in cell.json; a row carries only their ratios.
+    `escapes_net` is netted here against `floor`, the grid's clean-run floor per stage kind, so every row
+    uses the same floor; with no floor (None) it is null. `escapes_net_matched` is netted the same way
+    against the `matched_floor` of these cells, null when none is a false alarm. A policy that raised keeps
+    its row, with its `error` and no metrics, so the pairing stays visible. `reveal_after` is text because
+    it mixes task counts with "end". The per-task pass lists stay in cell.json; a row carries only their ratios.
     """
+    matched = matched_floor(cells)
     floors = {f"floor_{kind}": rate for kind, rate in (floor or {}).items()}
+    floors |= {f"matched_floor_{kind}": rate for kind, rate in (matched or {}).items()}
     rows = []
     for cell in cells:
-        if "error" in cell or not cell["fault_applied"]:
+        if not _measured(cell):
             continue
         manifest = cell["manifest"]
         identity = {
@@ -353,16 +382,20 @@ def cell_rows(cells: list[dict], floor: dict[str, float] | None) -> pd.DataFrame
         }
         for policy, outcome in cell["policies"].items():
             report = outcome.get("report")
-            net = None
-            if report is not None and floor is not None:
-                net = net_escapes(cell["labels"], report["decisions"], report["error"], floor)
+            nets = {
+                "escapes_net": _net_or_none(report, cell["labels"], floor),
+                "escapes_net_matched": _net_or_none(report, cell["labels"], matched),
+            }
             wall_clock = {name: outcome.get(name) for name in WALL_CLOCK_FIELDS}
             metrics = {name: value for name, value in outcome.get("metrics", {}).items() if name not in PER_TASK_FIELDS}
             rows.append(
-                identity | {"policy": policy} | metrics | {"escapes_net": net} | wall_clock
+                identity | {"policy": policy} | metrics | nets | wall_clock
                 | {"fault_applied": True, "error": outcome.get("error")} | floors
             )
-    return pd.DataFrame(rows)
+    frame = pd.DataFrame(rows)
+    if len(frame):
+        frame["escapes_net_matched"] = frame["escapes_net_matched"].astype(float)
+    return frame
 
 
 def net_escapes(labels: dict[str, bool], decisions: dict[str, str], error: str | None, floor: dict[str, float]) -> float | None:

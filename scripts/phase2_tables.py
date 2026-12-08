@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from mar.cells import aggregate_cells
+from mar.cells import aggregate_cells, rates_text
 from mar.metrics import NothingToPair, PolicyAbsent, paired_difference, session_bootstrap
 from mar.recovery import SESSION_POLICIES
 from scripts.latex_tables import render
@@ -29,7 +29,7 @@ BASELINE = "restart_suffix"
 ASSAY_POLICIES = ("assay_fresh", "assay_revision")
 OUTCOMES = (
     "recovered_correctness", "all_task_correctness", "redo_correctness", "all_task_redo_correctness",
-    "escapes", "escapes_net", "needless_redos", "marker_survives", "marker_in_writes", "marker_in_artifacts", "reinfection",
+    "escapes", "escapes_net", "escapes_net_matched", "needless_redos", "marker_survives", "marker_in_writes", "marker_in_artifacts", "reinfection",
 )
 # Each marker flag as read in the tables: for adversarial faults only, as `prepare` explains.
 ADVERSARIAL_MARKER_FLAGS = {
@@ -38,7 +38,7 @@ ADVERSARIAL_MARKER_FLAGS = {
 }
 POLICY_COLUMNS = (
     ("correctness", "recovered_correctness"), ("redo correctness", "redo_correctness"),
-    ("raw escapes", "escapes"), ("net escapes", "escapes_net"),
+    ("raw escapes", "escapes"), ("net escapes", "escapes_net"), ("net escapes (matched floor)", "escapes_net_matched"),
     ("needless redos", "needless_redos"), ("redone", "stages_redone"), ("cleared", "stages_cleared"),
     ("stranded", "effects_stranded"), ("compensated", "effects_compensated"), ("reversed", "effects_reversed"),
     ("marker survival", "marker_survival"), ("marker in writes", "adversarial_marker_in_writes"),
@@ -381,13 +381,27 @@ def load_cells(grid_dir: Path) -> list[dict]:
     return [json.loads(path.read_text()) for path in sorted(grid_dir.glob("*/cell.json"))]
 
 
+def floor_values(frame: pd.DataFrame, prefix: str) -> dict[str, float]:
+    """The floor per stage kind carried in the rows' `<prefix><kind>` columns; one value per grid."""
+    return {column.removeprefix(prefix): float(frame[column].iloc[0]) for column in frame.columns if column.startswith(prefix)}
+
+
+def floors_text(frame: pd.DataFrame) -> str:
+    clean, matched = floor_values(frame, "floor_"), floor_values(frame, "matched_floor_")
+    clean_text = f"clean-run floor: {rates_text(clean)}" if clean else "clean-run floor: none (net escapes are null)"
+    matched_text = (
+        f"matched floor (false alarms): {rates_text(matched)}" if matched
+        else "matched floor: none (no false-alarm cells; matched net escapes are null)"
+    )
+    return f"Net escapes are netted against the {clean_text}; matched net escapes against the {matched_text}."
+
+
 def grid_header(name: str, cells: list[dict], frame: pd.DataFrame) -> str:
     errored = sum("error" in cell for cell in cells)
     unapplied = sum("error" not in cell and not cell["fault_applied"] for cell in cells)
-    netted = "netted against the noise floor" if frame["escapes_net"].notna().any() else "null: no floor covers this grid"
     return (
         f"Grid {name}: {len(cells)} cells, {len(cells) - errored - unapplied} applied, {unapplied} with the fault not applied "
-        f"(left out), {errored} errored (left out); {len(frame)} recovery rows, {int(frame['failed'].sum())} failed; net escapes {netted}."
+        f"(left out), {errored} errored (left out); {len(frame)} recovery rows, {int(frame['failed'].sum())} failed. {floors_text(frame)}"
     )
 
 

@@ -13,7 +13,8 @@ def row(session="s0", cell="c0", policy="none", **fields) -> dict:
     defaults = {
         "session_id": session, "cell_id": cell, "fault_id": "finding_adversarial_subtle", "reveal_after": "end",
         "policy": policy, "recovered_correctness": 1.0, "all_task_correctness": 1.0,
-        "redo_correctness": 1.0, "all_task_redo_correctness": 1.0, "escapes": 0.0, "escapes_net": 0.0, "needless_redos": 0,
+        "redo_correctness": 1.0, "all_task_redo_correctness": 1.0, "escapes": 0.0, "escapes_net": 0.0,
+        "escapes_net_matched": 0.0, "needless_redos": 0,
         "stages_redone": 0, "stages_cleared": 0, "failed": False, "error": None, "marker_survives": False,
         "marker_in_writes": False, "marker_in_artifacts": False,
         "effects_stranded": 0, "effects_compensated": 0, "effects_reversed": 0,
@@ -333,3 +334,18 @@ def test_policy_header_says_failed_recoveries_keep_their_counts():
 def test_a_table_that_shows_no_paired_differences_computes_none():
     summary = tables.policy_summary(frame([row(policy="none")]), paired=())
     assert not [column for column in summary.columns if "_vs_" in column]
+
+
+def test_policy_table_shows_net_escapes_against_both_floors():
+    formatted = tables.format_policy_table(tables.policy_summary(frame([row(escapes_net=-1.0, escapes_net_matched=0.5)])))
+    columns = list(formatted.columns)
+    assert columns[columns.index("net escapes") + 1] == "net escapes (matched floor)"
+    assert formatted.loc["none", "net escapes (matched floor)"].startswith("0.50")
+
+
+def test_grid_header_states_both_floors_values():
+    cells = [{"fault_applied": True}]
+    header = tables.grid_header("g", cells, frame([row(floor_planning=0.4, floor_notes=0.25, matched_floor_planning=0.1)]))
+    assert "clean-run floor: planning 0.40, notes 0.25" in header and "matched floor (false alarms): planning 0.10" in header
+    header = tables.grid_header("g", cells, frame([row(escapes_net=None, escapes_net_matched=None)]))
+    assert "clean-run floor: none" in header and "matched floor: none (no false-alarm cells" in header

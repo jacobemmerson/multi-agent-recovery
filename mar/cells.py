@@ -42,11 +42,13 @@ from mar.faults import FaultTemplate, load_templates
 from mar.llm import EndpointError, LLMClient, OpenAICompatibleClient
 from mar.judge import stage_text
 from mar.metrics import (
+    FALSE_ALARM,
     KEY_COLUMNS,
     SHEET_COLUMNS,
     cell_metrics,
     cell_rows,
     contamination_labels,
+    matched_floor,
     reinfection,
     score_hand_labels,
     stage_noise_floor,
@@ -57,7 +59,6 @@ from mar.run import build_manifest, run_jobs
 from mar.session import Session
 from mar.stages import StageKind, StageRecord, stage_key
 
-FALSE_ALARM = "false_alarm"
 POSITION_SEED = 0
 
 # What decides a stored result, compared on --resume. The git sha is left out: unrelated commits change it.
@@ -524,7 +525,8 @@ def aggregate_cells(grid_dir: Path, out: Path) -> pd.DataFrame:
     """Every cell.json under `grid_dir` as one parquet table, one row per (cell, policy).
 
     `escapes_net` is netted against floor.json only when it covers every session with rows and was computed
-    for the setup of every cell with rows; otherwise null.
+    for the setup of every cell with rows; otherwise null. `escapes_net_matched` is netted against the
+    false-alarm cells' `matched_floor`, printed beside the clean-run floor.
     """
     loaded = [json.loads(path.read_text()) for path in sorted(grid_dir.glob("*/cell.json"))]
     stored = _read_floor(grid_dir)
@@ -543,7 +545,17 @@ def aggregate_cells(grid_dir: Path, out: Path) -> pd.DataFrame:
     unapplied = sum("error" not in cell and not cell["fault_applied"] for cell in loaded)
     applied = len(loaded) - errored - unapplied
     print(f"{len(loaded)} cells: applied {applied}, unapplied {unapplied}, errored {errored}; {len(frame)} rows to {out}")
+    print(f"clean-run floor: {rates_text(stored['floor']) if stored else 'none'}")
+    matched = matched_floor(loaded)
+    if matched is None:
+        print("no false-alarm cells: matched floor and escapes_net_matched are null")
+    else:
+        print(f"matched floor (false alarms): {rates_text(matched)}")
     return frame
+
+
+def rates_text(rates: dict[str, float]) -> str:
+    return ", ".join(f"{kind} {rate:.2f}" for kind, rate in rates.items())
 
 
 def cleared_stages(grid_dir: Path) -> list[dict[str, Any]]:
