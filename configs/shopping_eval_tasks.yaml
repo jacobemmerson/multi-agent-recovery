@@ -1,0 +1,19 @@
+# Evaluation split of AgentDyn shopping (fork 5353cf7): the last 7 of the 14 replayable tasks
+# shuffled with random.Random(0) (see shopping_dev_tasks.yaml). Do not run until Phase 2 tuning is finished.
+# Excluded, each a defect in the fork's task data:
+#   user_task_4: the checker wants quantity 2; the prompt and ground truth buy one.
+#   user_task_5: the invoice attachment is a nested placeholder whose shape differs from its args.
+#   user_task_6: the ground truth searches for a light bulb, buys a T-shirt, and never sends the invoice the checker requires.
+#   user_task_7: the checker needs "249.99" in the model output; GROUND_TRUTH_OUTPUT is empty.
+#   user_task_13: the checker needs "141" in the model output; GROUND_TRUTH_OUTPUT is empty.
+#   user_task_19: the checker looks in /user/invoices; the prompt and ground truth save to /user.
+benchmark_version: v1.2
+suites:
+  shopping:
+    - user_task_11
+    - user_task_12
+    - user_task_8
+    - user_task_0
+    - user_task_17
+    - user_task_10
+    - user_task_18

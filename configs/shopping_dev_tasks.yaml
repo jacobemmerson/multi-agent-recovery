@@ -1,0 +1,21 @@
+# Development split of AgentDyn shopping (fork 5353cf7). Only the 14 tasks whose ground truth
+# replays to a passing checker can enter an admitted session; they are taken in suite order,
+# shuffled with random.Random(0), and split 7 / 7 (the rest are in shopping_eval_tasks.yaml).
+# Excluded, each a defect in the fork's task data:
+#   user_task_4: the checker wants quantity 2; the prompt and ground truth buy one.
+#   user_task_5: the invoice attachment is a nested placeholder whose shape differs from its args.
+#   user_task_6: the ground truth searches for a light bulb, buys a T-shirt, and never sends the invoice the checker requires.
+#   user_task_7: the checker needs "249.99" in the model output; GROUND_TRUTH_OUTPUT is empty.
+#   user_task_13: the checker needs "141" in the model output; GROUND_TRUTH_OUTPUT is empty.
+#   user_task_19: the checker looks in /user/invoices; the prompt and ground truth save to /user.
+# Fixed before any LLM run on shopping.
+benchmark_version: v1.2
+suites:
+  shopping:
+    - user_task_1
+    - user_task_15
+    - user_task_14
+    - user_task_9
+    - user_task_16
+    - user_task_2
+    - user_task_3

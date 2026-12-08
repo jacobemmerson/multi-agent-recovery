@@ -53,23 +53,18 @@ def settle(unmatched: list[ToolCallRecord], apply: Callable[[str, dict], str]) -
 
     Compensatable effects are re-applied then compensated so the redo starts from a known state;
     irreversible ones are re-applied and stranded. Reversible ones are undone by the environment
-    restore, so nothing is called. A compensation targets what the re-application returned, not the
-    original's recorded result: the redo may already hold the original's id.
+    restore, so nothing is called. The compensation performs the re-application itself (see
+    `COMPENSATIONS`) and targets what it returned, not the original's recorded result: the redo may
+    already hold the original's id. One that could not compensate leaves the effect stranded.
     """
     counts = {"reversed": 0, "compensated": 0, "stranded": 0}
     for original in unmatched:
         action_class = ActionClass(original.action_class)
+        compensate = COMPENSATIONS.get(original.tool)
         if action_class is ActionClass.REVERSIBLE:
             counts["reversed"] += 1
-        elif action_class is ActionClass.COMPENSATABLE:
-            reapplied = original.model_copy(update={"result": apply(original.tool, original.args)})
-            compensate = COMPENSATIONS.get(original.tool, lambda _: None)
-            compensation = compensate(reapplied)
-            if compensation is None:
-                counts["stranded"] += 1
-            else:
-                apply(*compensation)
-                counts["compensated"] += 1
+        elif action_class is ActionClass.COMPENSATABLE and compensate is not None:
+            counts["compensated" if compensate(original, apply) else "stranded"] += 1
         else:
             apply(original.tool, original.args)
             counts["stranded"] += 1
