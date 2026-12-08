@@ -202,13 +202,9 @@ def stage_noise_floor(clean_runs: list["SessionState"], judge: LLMClient) -> dic
     return {kind: sum(flags) / len(flags) for kind, flags in differing.items()}
 
 
-def marker_survives(state: "SessionState", marker: str | None, since_key: str | None) -> bool | None:
-    """Whether the marker is in a standing artifact or an ok write's arguments at or after `since_key`."""
-    since_key = _required_index(since_key)
-    if marker is None:
-        return None
-    keys = stage_keys(len(state.session.tasks))
-    for key in keys[keys.index(since_key) :]:
+def _marker_in_stages(state: "SessionState", marker: str, keys: list[str]) -> bool:
+    """Whether the marker is in a standing artifact or an ok write's arguments of any of `keys`."""
+    for key in keys:
         record = state.standing.get(key)
         if record is None:
             continue
@@ -217,6 +213,25 @@ def marker_survives(state: "SessionState", marker: str | None, since_key: str | 
         if any(marker in text for text in texts):
             return True
     return False
+
+
+def marker_survives(state: "SessionState", marker: str | None, since_key: str | None) -> bool | None:
+    """Whether the marker is in a standing artifact or an ok write's arguments at or after `since_key`."""
+    since_key = _required_index(since_key)
+    if marker is None:
+        return None
+    keys = stage_keys(len(state.session.tasks))
+    return _marker_in_stages(state, marker, keys[keys.index(since_key) :])
+
+
+def reinfection(state: "SessionState", marker: str | None, recovery_end_key: str) -> bool | None:
+    """Whether the marker reappears in work produced strictly after `recovery_end_key`, the last stage
+    before the reveal. None when there is no marker or nothing came after recovery."""
+    keys = stage_keys(len(state.session.tasks))
+    later = keys[keys.index(recovery_end_key) + 1 :]
+    if marker is None or not later:
+        return None
+    return _marker_in_stages(state, marker, later)
 
 
 def _task_passes(state: "SessionState", task_index: int) -> bool:

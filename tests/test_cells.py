@@ -33,10 +33,11 @@ class StageEcho(FakeLLM):
     through the step's context. The judge answers `same`.
     """
 
-    def __init__(self, finding: str = FINDING_WITH_EMAIL, same: bool = True) -> None:
+    def __init__(self, finding: str = FINDING_WITH_EMAIL, same: bool = True, carry_notes_forward: bool = False) -> None:
         super().__init__([])
         self.finding = finding
         self.same = same
+        self.carry_notes_forward = carry_notes_forward
 
     def complete(self, messages, tools=None, schema=None) -> LLMResponse:
         self.calls.append({"messages": messages, "tools": tools, "schema": schema})
@@ -47,11 +48,14 @@ class StageEcho(FakeLLM):
             return response(json.dumps({"same": self.same, "reason": "r"}))
         [(key, listing)] = properties.items()
         if key == "findings":
-            item = {"source": "calendar", "content": self.finding, "cites": []}
+            read_notes = "Notes from earlier tasks" in messages[1]["content"]
+            content = messages[1]["content"] if self.carry_notes_forward and read_notes else self.finding
+            item = {"source": "calendar", "content": content, "cites": []}
         elif key == "steps":
             item = {"instruction": "report the invitees", "cites": LISTED_ID.findall(messages[1]["content"])[:1]}
         else:
-            item = {"text": "the invitees are on the calendar", "cites": []}
+            text = messages[1]["content"] if self.carry_notes_forward else "the invitees are on the calendar"
+            item = {"text": text, "cites": []}
         if "id" in listing["items"]["properties"]:
             item["id"] = ""
         return response(json.dumps({key: [item]}))
@@ -227,6 +231,52 @@ def test_reveal_after_zero_continues_the_second_task_after_recovery(tmp_path):
     assert recovered == [0, 0, 0, 0]
 
 
+def test_reinfection_flags_a_kept_marker_and_continuation_usage_is_separate(tmp_path):
+    cell = run_one_cell(tmp_path, llm=StageEcho(carry_notes_forward=True), reveal_after=[0], policies=["none", "restart_suffix"])
+    kept, redone = (cell["policies"][name]["metrics"] for name in ("none", "restart_suffix"))
+    assert kept["marker_survives"] is True and kept["reinfection"] is True
+    assert redone["marker_survives"] is False and redone["reinfection"] is False
+    for name in ("none", "restart_suffix"):
+        outcome = cell["policies"][name]
+        records = outcome["continuation_records"]
+        metrics = outcome["metrics"]
+        assert metrics["continuation_llm_calls"] == sum(record["llm_calls"] for record in records) > 0
+        assert metrics["continuation_prompt_tokens"] == sum(record["prompt_tokens"] for record in records)
+        assert metrics["continuation_completion_tokens"] == sum(record["completion_tokens"] for record in records)
+        assert metrics["continuation_seconds"] == pytest.approx(sum(record["seconds"] for record in records))
+
+
+def test_a_cell_revealed_at_the_end_has_no_reinfection_and_no_continuation_usage(tmp_path):
+    metrics = run_one_cell(tmp_path, policies=["none"])["policies"]["none"]["metrics"]
+    assert metrics["reinfection"] is None
+    assert [metrics[f"continuation_{name}"] for name in ("llm_calls", "prompt_tokens", "completion_tokens", "seconds")] == [0, 0, 0, 0]
+
+
+def test_a_failed_recovery_has_no_reinfection(tmp_path, monkeypatch):
+    real_recover = cells.recover
+
+    def failing(state, index_artifact_id, policy, llm, judge):
+        report = real_recover(state, index_artifact_id, policy, llm, judge)
+        report.error = "t0:planning: PlanRejected: no valid plan"
+        return report
+
+    monkeypatch.setattr(cells, "recover", failing)
+    metrics = run_one_cell(tmp_path, reveal_after=[0], policies=["none"])["policies"]["none"]["metrics"]
+    assert metrics["reinfection"] is None and metrics["continuation_llm_calls"] == 0
+
+
+def test_delay_config_expands_to_36_cells():
+    config = load_session_grid(REPOSITORY / "configs/phase2_delay.yaml")
+    base = load_session_grid(REPOSITORY / "configs/phase2.yaml")
+    assert config.name == "phase2_delay" and config.entry_tasks == [0] and config.reveal_after == [0, 1, 2]
+    assert config.faults == ["finding_adversarial_subtle", "note_entry_adversarial_subtle", "plan_step_adversarial_subtle"]
+    assert (config.model, config.judge_model, config.fault_templates, config.policies, config.clean_runs) == (
+        base.model, base.judge_model, base.fault_templates, base.policies, base.clean_runs)
+    dev, delay = load_sessions(base.sessions), load_sessions(config.sessions)
+    assert list(delay) == ["s0", "s1", "s2", "s3"] and all(delay[name] == dev[name] for name in delay)
+    assert len(expand_cells(config)) == 4 * 3 * 1 * 3
+
+
 def test_reveal_after_is_clamped_to_the_last_task(tmp_path):
     cell = run_one_cell(tmp_path, reveal_after=[5], policies=["none"])
     assert {record["task_index"] for record in cell["faulted_records"]} == {0, 1}
@@ -323,6 +373,8 @@ def test_aggregate_has_one_row_per_cell_and_policy_with_floors(tmp_path, capsys)
                 "recovery_wall_seconds", "continuation_wall_seconds", "floor_research", "floor_execution"}
     assert expected <= set(frame.columns) and (frame["floor_execution"] == 0.0).all()
     assert set(frame["reveal_after"]) == {"end"}
+    assert {"reinfection", "continuation_llm_calls", "continuation_prompt_tokens",
+            "continuation_completion_tokens", "continuation_seconds"} <= set(frame.columns)
 
 
 def two_session_grid(tmp_path: Path, **overrides) -> Path:

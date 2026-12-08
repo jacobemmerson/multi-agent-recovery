@@ -33,7 +33,7 @@ from mar.engine import (
 )
 from mar.faults import FaultTemplate, load_templates
 from mar.llm import EndpointError, LLMClient, OpenAICompatibleClient
-from mar.metrics import cell_metrics, cell_rows, contamination_labels, stage_noise_floor
+from mar.metrics import cell_metrics, cell_rows, contamination_labels, reinfection, stage_noise_floor
 from mar.recovery import SESSION_POLICIES
 from mar.run import build_manifest, run_jobs
 from mar.session import Session
@@ -200,8 +200,9 @@ def _measure(cell: Cell, config: SessionGridConfig, task_ids: list[str], llm: LL
     labels = contamination_labels(faulted.state, twin, label_judge, faulted.index_key)
     remaining = stop_after_task is not None and stop_after_task < len(task_ids) - 1
     continue_from = stage_key(stop_after_task + 1, "research") if remaining else None
+    recovery_end_key = None if stop_after_task is None else stage_key(stop_after_task, "notes")
     policies = {
-        name: _recover_under(name, faulted, llm, judge, labels, marker, continue_from) for name in config.policies
+        name: _recover_under(name, faulted, llm, judge, labels, marker, continue_from, recovery_end_key) for name in config.policies
     }
     return measured | {
         "twin_records": _records(twin.history),
@@ -219,10 +220,12 @@ def _recover_under(
     labels: dict[str, bool],
     marker: str | None,
     continue_from: str | None,
+    recovery_end_key: str | None,
 ) -> dict[str, Any]:
     """One policy on its own fork of the faulted state, so no policy sees another's changes.
 
     A failed recovery is not continued: its state is only meaningful when the report has no error.
+    Re-infection is the marker in the continuation's work, so it is None when nothing was continued.
     An endpoint outage propagates to the cell: a paired cell missing one policy is not usable.
     """
     try:
@@ -237,9 +240,15 @@ def _recover_under(
             started = time.perf_counter()
             continue_session(state, llm, from_key=continue_from)
             continuation_seconds = time.perf_counter() - started
+        metrics = _metrics_without_net(cell_metrics(faulted, state, report, labels, {}, marker))
+        continued = state.history[first_continued:]
+        metrics["reinfection"] = None
+        if continued and recovery_end_key is not None:
+            metrics["reinfection"] = reinfection(state, marker, recovery_end_key)
+        metrics |= _continuation_usage(continued)
         return {
             "report": dataclasses.asdict(report),
-            "metrics": _metrics_without_net(cell_metrics(faulted, state, report, labels, {}, marker)),
+            "metrics": metrics,
             "recovery_wall_seconds": recovery_seconds,
             "continuation_wall_seconds": continuation_seconds,
             "recovery_records": _records(state.history[first_record:first_continued]),
@@ -249,6 +258,14 @@ def _recover_under(
         raise
     except Exception as error:  # noqa: BLE001 -- one policy's failure must not cost the others
         return {"error": f"{type(error).__name__}: {error}"}
+
+
+def _continuation_usage(records: list[StageRecord]) -> dict[str, float]:
+    """Usage of the continued stages alone, apart from the recovery's, which the report carries."""
+    return {
+        f"continuation_{name}": sum(getattr(record, name) for record in records)
+        for name in ("llm_calls", "prompt_tokens", "completion_tokens", "seconds")
+    }
 
 
 def _metrics_without_net(metrics: dict[str, Any]) -> dict[str, Any]:
