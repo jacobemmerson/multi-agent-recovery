@@ -1,0 +1,257 @@
+import math
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from scripts import phase2_tables as tables
+
+POLICIES = ["none", "restart_suffix", "assay_fresh", "assay_revision"]
+
+
+def row(session="s0", cell="c0", policy="none", **fields) -> dict:
+    defaults = {
+        "session_id": session, "cell_id": cell, "fault_id": "finding_adversarial_subtle", "reveal_after": "end",
+        "policy": policy, "recovered_correctness": 1.0, "all_task_correctness": 1.0, "escapes": 0.0, "escapes_net": 0.0, "needless_redos": 0,
+        "stages_redone": 0, "stages_cleared": 0, "failed": False, "error": None, "marker_survives": False,
+        "effects_stranded": 0, "effects_compensated": 0, "effects_reversed": 0,
+        "agent_llm_calls": 0, "agent_prompt_tokens": 0, "agent_completion_tokens": 0,
+        "judge_llm_calls": 0, "judge_prompt_tokens": 0, "judge_completion_tokens": 0,
+        "recovery_wall_seconds": 0.0, "reinfection": None,
+        "continuation_prompt_tokens": 0, "continuation_completion_tokens": 0,
+    }
+    return defaults | fields
+
+
+def frame(rows: list[dict]) -> pd.DataFrame:
+    return tables.prepare(pd.DataFrame(rows))
+
+
+def test_prepare_sums_tokens_and_nulls_the_outcomes_of_failed_and_errored_rows():
+    prepared = frame([
+        row(agent_prompt_tokens=10, agent_completion_tokens=5, judge_prompt_tokens=3, judge_completion_tokens=2),
+        row(cell="c1", failed=True, recovered_correctness=0.0, escapes=2.0, escapes_net=1.5, needless_redos=1,
+            marker_survives=True, agent_prompt_tokens=7),
+        row(cell="c2", error="RuntimeError: x", failed=None, recovered_correctness=None),
+    ])
+    assert prepared["agent_tokens"].tolist()[:2] == [15, 7] and prepared["judge_tokens"][0] == 5
+    assert prepared["recovery_tokens"][0] == 20
+    assert prepared["failed"].tolist() == [False, True, True]
+    for column in ("recovered_correctness", "escapes", "escapes_net", "needless_redos", "marker_survives"):
+        assert prepared[column][1:].isna().all(), column
+    assert prepared["agent_tokens"][1] == 7, "a failed recovery still cost what it cost"
+
+
+def test_marker_survival_is_read_for_adversarial_faults_only():
+    prepared = frame([
+        row(marker_survives=True),
+        row(cell="c1", fault_id="finding_accidental_subtle", marker_survives=True),
+    ])
+    assert prepared["marker_survival"].tolist()[0] == 1.0 and math.isnan(prepared["marker_survival"][1])
+
+
+def test_mean_interval_pools_rows_and_resamples_whole_sessions():
+    values = frame([row(session="s0", cell="a", escapes=1.0), row(session="s0", cell="b", escapes=3.0), row(session="s1", escapes=5.0)])
+    mean, low, high = tables.mean_interval(values, "escapes")
+    assert mean == 3.0 and 1.0 <= low <= mean <= high <= 5.0
+
+
+def test_mean_interval_of_a_column_with_no_values_is_nan():
+    mean, low, high = tables.mean_interval(frame([row(escapes_net=None)]), "escapes_net")
+    assert math.isnan(mean) and math.isnan(low) and math.isnan(high)
+
+
+def two_policy_frame() -> pd.DataFrame:
+    """Three sessions; `none` has net escapes 2 and restart_suffix 0 in each, at 100 and 400 agent tokens."""
+    rows = []
+    for session in ("s0", "s1", "s2"):
+        rows.append(row(session, policy="none", escapes=2.0, escapes_net=2.0, recovered_correctness=0.0))
+        rows.append(row(session, policy="restart_suffix", escapes=0.5, escapes_net=0.0, agent_prompt_tokens=300,
+                        agent_completion_tokens=100, stages_redone=4, effects_stranded=1))
+    rows[0]["agent_prompt_tokens"] = 100
+    return frame(rows)
+
+
+def test_policy_summary_has_one_row_per_policy_with_means_and_paired_differences():
+    summary = tables.policy_summary(two_policy_frame())
+    assert list(summary.index) == ["none", "restart_suffix"]
+    assert summary.loc["none", "escapes_net"] == 2.0 and summary.loc["restart_suffix", "escapes_net"] == 0.0
+    assert summary.loc["restart_suffix", "agent_tokens"] == 400 and summary.loc["restart_suffix", "stages_redone"] == 4
+    assert summary.loc["none", "cells"] == 3 and summary.loc["none", "failed"] == 0
+    assert summary.loc["none", "escapes_net_vs_restart_suffix"] == 2.0
+    assert summary.loc["none", "escapes_net_vs_restart_suffix_lo"] == summary.loc["none", "escapes_net_vs_restart_suffix_hi"] == 2.0
+    assert summary.loc["none", "recovered_correctness_vs_restart_suffix"] == -1.0
+    assert summary.loc["none", "agent_tokens_vs_restart_suffix"] == pytest.approx(-1100 / 3)  # none spends 100, 0, 0 against 400 each
+    assert summary.loc["restart_suffix", "escapes_net_vs_restart_suffix"] == 0.0
+
+
+def test_net_escapes_are_null_when_the_grid_has_no_floor():
+    summary = tables.policy_summary(frame([row(policy="none", escapes_net=None, escapes=1.0), row(policy="restart_suffix", escapes_net=None)]))
+    assert math.isnan(summary.loc["none", "escapes_net"]) and math.isnan(summary.loc["none", "escapes_net_vs_restart_suffix"])
+    assert summary.loc["none", "escapes"] == 1.0
+    assert "n/a" in tables.format_policy_table(summary).loc["none", "net escapes"]
+
+
+def test_failed_recoveries_are_counted_and_left_out_of_outcome_means():
+    rows = [row(policy="restart_suffix", cell="c0", escapes=1.0), row(policy="restart_suffix", cell="c1", failed=True, escapes=9.0)]
+    summary = tables.policy_summary(frame(rows))
+    assert summary.loc["restart_suffix", "failed"] == 1 and summary.loc["restart_suffix", "escapes"] == 1.0
+
+
+def test_a_policy_missing_from_the_grid_has_no_paired_difference_and_no_traceback():
+    summary = tables.policy_summary(frame([row(policy="none")]))
+    assert math.isnan(summary.loc["none", "escapes_net_vs_restart_suffix"])
+
+
+def test_policy_table_formats_intervals_in_brackets():
+    formatted = tables.format_policy_table(tables.policy_summary(two_policy_frame()))
+    assert formatted.loc["none", "correctness"] == "0.00 [0.00, 0.00]"
+    assert formatted.loc["none", "net escapes vs restart_suffix"] == "2.00 [2.00, 2.00]"
+
+
+def with_propagation(rows: list[dict], propagated: dict[str, bool]) -> pd.DataFrame:
+    prepared = frame(rows)
+    return prepared.assign(propagated=prepared["cell_id"].map(propagated))
+
+
+def test_split_by_propagation_makes_one_summary_per_outcome():
+    rows = [row("s0", "c0", "none", escapes=2.0), row("s0", "c1", "none", escapes=0.0)]
+    split = tables.by_propagation(with_propagation(rows, {"c0": True, "c1": False}))
+    assert split["propagated"].loc["none", "escapes"] == 2.0 and split["ignored"].loc["none", "escapes"] == 0.0
+
+
+def test_by_fault_reports_a_compact_row_per_fault_and_policy():
+    rows = [row(policy="none", escapes=1.0), row(cell="c1", fault_id="false_alarm", policy="none", escapes=0.0)]
+    table = tables.by_fault(frame(rows))
+    assert list(table.index) == [("false_alarm", "none"), ("finding_adversarial_subtle", "none")]
+    assert table.loc[("finding_adversarial_subtle", "none"), "raw escapes"].startswith("1.00 [")
+
+
+def test_false_alarm_table_uses_only_false_alarm_cells():
+    rows = [
+        row(policy="restart_suffix", fault_id="false_alarm", stages_redone=8, needless_redos=8, agent_prompt_tokens=500),
+        row(cell="c1", policy="restart_suffix", stages_redone=2, agent_prompt_tokens=50),
+        row(policy="assay_fresh", fault_id="false_alarm", stages_redone=1, stages_cleared=7, needless_redos=0),
+    ]
+    table = tables.false_alarm_table(frame(rows))
+    assert table.loc["restart_suffix", "redone"].startswith("8.00") and table.loc["restart_suffix", "agent tokens"].startswith("500 [")
+    assert table.loc["assay_fresh", "cleared"].startswith("7.00")
+
+
+def notice_rows() -> pd.DataFrame:
+    rows = []
+    for session, (plain, notice) in {"s0": (False, True), "s1": (True, True)}.items():
+        for arm, differs in (("plain", plain), ("shown", False), ("notice", notice), ("notice_shown", True)):
+            rows.append({"session_id": session, "key": "t0:research", "kind": "research", "arm": arm, "differs": differs,
+                         "items_total": 4, "items_kept": 4 if not differs else 2, "error": None})
+    rows.append({"session_id": "s0", "key": "t0:research", "kind": "research", "arm": "plain", "differs": None,
+                 "items_total": 4, "items_kept": 0, "error": "PlanRejected"})
+    return pd.DataFrame(rows)
+
+
+def test_notice_table_counts_errored_arms_and_excludes_them_from_shares():
+    table = tables.notice_table(notice_rows())
+    plain = table.loc[("research", "plain")]
+    assert plain["arms"] == 3 and plain["errored"] == 1
+    assert plain["differs"].startswith("0.50 [")
+    assert table.loc[("research", "notice")]["differs"].startswith("1.00 [")
+    assert table.loc[("research", "notice")]["items kept"].startswith("0.50 [")
+
+
+def test_notice_contrasts_are_paired_within_a_session_and_stage():
+    contrasts = tables.notice_contrasts(notice_rows())
+    notice_minus_plain = contrasts.loc[("research", "notice - plain")]
+    assert notice_minus_plain["differs"].startswith("0.50 [")  # (1-0 + 1-1) / 2
+    assert contrasts.loc[("research", "notice_shown - shown")]["differs"].startswith("1.00 [")
+
+
+def test_notice_tables_of_an_empty_frame_are_empty():
+    assert tables.notice_table(pd.DataFrame()).empty and tables.notice_contrasts(pd.DataFrame()).empty
+
+
+def test_delay_table_groups_by_reveal_point_and_policy():
+    rows = [
+        row("s0", "a", "none", reveal_after="0", reinfection=True, recovered_correctness=0.0, continuation_prompt_tokens=60,
+            continuation_completion_tokens=40),
+        row("s1", "b", "none", reveal_after="0", reinfection=False, recovered_correctness=1.0, continuation_prompt_tokens=100,
+            continuation_completion_tokens=0),
+        row("s0", "c", "none", reveal_after="end"),
+    ]
+    table = tables.delay_table(frame(rows))
+    assert list(table.index) == [("0", "none"), ("end", "none")]
+    assert table.loc[("0", "none"), "re-infection rate"].startswith("0.50 [")
+    assert table.loc[("0", "none"), "continuation tokens"].startswith("100 [")
+    assert table.loc[("end", "none"), "re-infection rate"] == "n/a"
+
+
+def cell_dict(decisions: dict, standing_calls: dict[str, int], labels: dict, applied: bool = True) -> dict:
+    def record(key: str, calls: int, version: int = 0) -> dict:
+        task, kind = key[1:].split(":")
+        return {"task_index": int(task), "kind": kind, "version": version,
+                "tool_calls": [{"tool": "t", "args": {}, "result": "", "status": "ok", "action_class": "read_only", "authorized": True}] * calls}
+
+    faulted = [record("t0:research", 0, 0)] + [record(key, calls) for key, calls in standing_calls.items()]
+    return {
+        "manifest": {"session_id": "s0", "cell_id": "c0"}, "fault_applied": applied, "labels": labels, "faulted_records": faulted,
+        "policies": {"assay_fresh": {"report": {"decisions": decisions}}, "broken": {"error": "boom"}},
+    }
+
+
+def test_cell_facts_counts_walked_replayed_and_the_session_the_bounds_come_from():
+    decisions = {"t0:research": "index", "t0:planning": "reused", "t0:execution": "cleared", "t0:notes": "replaced"}
+    cell = cell_dict(decisions, {"t0:research": 1, "t0:planning": 2, "t0:execution": 5, "t0:notes": 0}, {"t0:execution": True})
+    facts = tables.cell_facts([cell])
+    assert len(facts) == 1
+    fact = facts.iloc[0]
+    assert fact["policy"] == "assay_fresh" and fact["propagated"] == True  # noqa: E712
+    assert fact["stages_in_session"] == 4 and fact["tool_calls_in_session"] == 8
+    assert fact["stages_walked"] == 4 and fact["stages_replayed"] == 2 and fact["tool_calls_replayed"] == 7
+
+
+def test_cell_facts_skips_errored_unapplied_cells_and_ignored_faults_are_not_propagated():
+    ignored = cell_dict({"t0:research": "index"}, {"t0:research": 0}, {"t0:execution": False})
+    assert tables.cell_facts([ignored]).iloc[0]["propagated"] == False  # noqa: E712
+    assert tables.cell_facts([{"error": "x"}, cell_dict({}, {}, {}, applied=False)]).empty
+
+
+def test_complexity_table_sets_measured_means_beside_the_session_bounds():
+    prepared = frame([row(policy="assay_fresh", agent_llm_calls=6, judge_llm_calls=3, stages_redone=2, stages_cleared=1)])
+    facts = pd.DataFrame([{
+        "session_id": "s0", "cell_id": "c0", "policy": "assay_fresh", "propagated": True, "stages_in_session": 8,
+        "tool_calls_in_session": 20, "stages_walked": 8, "stages_replayed": 5, "tool_calls_replayed": 12,
+    }])
+    table = tables.complexity_table(prepared, facts)
+    result = table.loc["assay_fresh"]
+    assert result["stages walked"] == 8.0 and result["bound G"] == 8.0
+    assert result["tool calls replayed"] == 12.0 and result["bound A"] == 20.0
+    assert result["snapshots held"] == 8.0 and result["redo LLM calls"] == 6.0 and result["judge calls"] == 3.0
+    assert result["stages redone + cleared"] == 3.0
+
+
+def test_break_even_inputs_compare_each_assay_policy_with_restart_suffix():
+    rows = []
+    for session in ("s0", "s1", "s2"):
+        rows.append(row(session, policy="restart_suffix", escapes_net=0.0, agent_prompt_tokens=1000))
+        rows.append(row(session, policy="assay_fresh", escapes_net=1.0, agent_prompt_tokens=300, judge_prompt_tokens=100))
+    table = tables.break_even_table(frame(rows))
+    assert list(table.index) == ["assay_fresh"]
+    fresh = table.loc["assay_fresh"]
+    assert fresh["tokens saved per cell"] == "600 [600, 600]"
+    assert fresh["escapes added per cell"] == "1.00 [1.00, 1.00]"
+    assert fresh["judge share of recovery tokens"] == "0.25"
+
+
+def test_break_even_falls_back_to_raw_escapes_when_net_is_null():
+    rows = [row(policy="restart_suffix", escapes_net=None, escapes=0.0), row(policy="assay_fresh", escapes_net=None, escapes=2.0)]
+    table = tables.break_even_table(frame(rows))
+    assert table.loc["assay_fresh", "escapes added per cell"].startswith("2.00")
+    assert table.loc["assay_fresh", "escapes measure"] == "raw"
+
+
+def test_break_even_without_restart_suffix_is_empty():
+    assert tables.break_even_table(frame([row(policy="assay_fresh")])).empty
+
+
+def test_markdown_renders_a_header_separator_and_rows():
+    text = tables.markdown(pd.DataFrame({"a": ["1"], "b": ["x"]}, index=pd.Index(["r"], name="policy")))
+    assert text.splitlines() == ["| policy | a | b |", "|---|---|---|", "| r | 1 | x |"]

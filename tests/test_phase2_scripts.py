@@ -1,0 +1,69 @@
+import json
+
+import pandas as pd
+
+from mar.cells import run_grid
+from scripts import phase2_figure, phase2_tables
+from tests.test_cells import StageEcho, config_file
+from tests.test_phase2_tables import notice_rows
+
+ALL_POLICIES = ["none", "restart_suffix", "traced_only", "exposed_only", "assay_fresh", "assay_revision"]
+
+
+def run_small_grid(tmp_path, name="grid", **overrides):
+    path = config_file(tmp_path, name=name, policies=ALL_POLICIES, faults=["finding_adversarial_subtle", "false_alarm"], **overrides)
+    run_grid(path, tmp_path / "runs", resume=False, workers=1, llm=StageEcho(), judge=StageEcho(same=False))
+    return tmp_path / "runs" / name
+
+
+def test_tables_script_writes_every_table_for_a_grid_notice_parquet_and_delay_sweep(tmp_path, capsys):
+    grid = run_small_grid(tmp_path)
+    delay_dir = tmp_path / "delay"
+    delay_dir.mkdir()
+    delay = run_small_grid(delay_dir, name="delay", reveal_after=[0])
+    notice = tmp_path / "notice.parquet"
+    notice_rows().to_parquet(notice)
+    out = tmp_path / "tables"
+    phase2_tables.main(["--grid", str(grid), "--notice", str(notice), "--delay", str(delay), "--out", str(out)])
+    written = {path.name for path in out.iterdir()}
+    for expected in ("policy_grid.md", "by_fault_grid.md", "by_fault_grid.tex", "false_alarm_grid.md", "complexity_grid.md",
+                     "break_even_grid.md", "notice_control.md", "notice_control.tex", "delay_delay.md", "policy_propagated_grid.md"):
+        assert expected in written, expected
+    policy = (out / "policy_grid.md").read_text()
+    assert policy.startswith("# Recovery policies on grid") and "Grid grid: 2 cells, 2 applied" in policy
+    assert all(name in policy for name in ALL_POLICIES) and "restart_suffix" in policy
+    assert r"\begin{tabular}" in (out / "by_fault_grid.tex").read_text()
+    assert "Traceback" not in capsys.readouterr().out
+
+
+def test_tables_script_with_empty_or_missing_inputs_says_so_and_does_not_fail(tmp_path, capsys):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    out = tmp_path / "tables"
+    phase2_tables.main(["--grid", str(empty), "--grid", str(tmp_path / "absent"), "--notice", str(tmp_path / "none.parquet"),
+                        "--delay", str(empty), "--out", str(out)])
+    printed = capsys.readouterr().out
+    assert printed.count("no cell.json found") == 3 and "not found; notice-control table skipped" in printed
+    assert list(out.iterdir()) == []
+
+
+def test_tables_script_with_an_empty_notice_frame_skips_that_table(tmp_path, capsys):
+    notice = tmp_path / "notice.parquet"
+    pd.DataFrame(columns=["session_id", "key", "kind", "arm", "differs", "items_total", "items_kept", "error"]).to_parquet(notice)
+    phase2_tables.main(["--notice", str(notice), "--out", str(tmp_path / "tables")])
+    assert "notice_control: no data, table skipped" in capsys.readouterr().out
+
+
+def test_a_grid_with_only_errored_cells_reports_in_the_header_and_skips(tmp_path, capsys):
+    grid = tmp_path / "bad"
+    (grid / "c0").mkdir(parents=True)
+    (grid / "c0/cell.json").write_text(json.dumps({"manifest": {"cell_id": "c0"}, "error": "boom"}))
+    phase2_tables.main(["--grid", str(grid), "--out", str(tmp_path / "tables")])
+    assert "no cell with an applied fault" in capsys.readouterr().out
+
+
+def test_figure_script_writes_one_figure_per_grid(tmp_path):
+    grid = run_small_grid(tmp_path)
+    out = tmp_path / "figures"
+    phase2_figure.main(["--grid", str(grid), "--out", str(out)])
+    assert (out / "cost_vs_escapes_grid.png").stat().st_size > 0 and (out / "cost_vs_escapes_grid.pdf").stat().st_size > 0
