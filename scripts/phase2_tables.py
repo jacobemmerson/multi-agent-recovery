@@ -29,7 +29,7 @@ BASELINE = "restart_suffix"
 ASSAY_POLICIES = ("assay_fresh", "assay_revision")
 OUTCOMES = (
     "recovered_correctness", "all_task_correctness", "redo_correctness", "all_task_redo_correctness",
-    "escapes", "escapes_net", "escapes_net_matched", "needless_redos", "marker_survives", "marker_in_writes", "marker_in_artifacts",
+    "escapes", "escapes_net", "escapes_net_matched", "kept_by_revision", "needless_redos", "marker_survives", "marker_in_writes", "marker_in_artifacts",
     "marker_in_stranded_approx", "reinfection",
 )
 # Each marker flag as read in the tables: for adversarial faults only, as `prepare` explains.
@@ -41,7 +41,7 @@ ADVERSARIAL_MARKER_FLAGS = {
 OUTCOME_COLUMNS = (
     ("correctness", "recovered_correctness"), ("redo correctness", "redo_correctness"),
     ("raw escapes", "escapes"), ("net escapes", "escapes_net"), ("net escapes (matched floor)", "escapes_net_matched"),
-    ("needless redos", "needless_redos"),
+    ("kept by revision", "kept_by_revision"), ("needless redos", "needless_redos"),
     ("marker survival", "marker_survival"), ("marker in writes", "adversarial_marker_in_writes"),
     ("marker in artifacts", "adversarial_marker_in_artifacts"), ("marker in stranded (approx.)", "adversarial_marker_in_stranded_approx"),
 )
@@ -79,7 +79,9 @@ POLICY_NOTE = (
     "only, so it misses originals that settle re-applied; marker in stranded (approx.) is an approximation of those: "
     "an ok compensatable or irreversible original write at or after the index stage, in a redone stage, carrying the "
     "marker, with no write of the same tool and arguments in that stage's redo. It cannot see the ledger's judged "
-    "free-text matches or whether a compensation succeeded."
+    "free-text matches or whether a compensation succeeded. The kept by revision column counts stages assay_revision replaced "
+    "with exactly the original artifact ids, which are effectively kept: escapes do not count contaminated stages "
+    "kept this way, so they flatter assay_revision by up to that count."
 )
 
 

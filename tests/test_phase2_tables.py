@@ -14,7 +14,7 @@ def row(session="s0", cell="c0", policy="none", **fields) -> dict:
         "session_id": session, "cell_id": cell, "fault_id": "finding_adversarial_subtle", "reveal_after": "end",
         "policy": policy, "propagated": True, "marker_propagated": None, "recovered_correctness": 1.0, "all_task_correctness": 1.0,
         "redo_correctness": 1.0, "all_task_redo_correctness": 1.0, "escapes": 0.0, "escapes_net": 0.0,
-        "escapes_net_matched": 0.0, "needless_redos": 0,
+        "escapes_net_matched": 0.0, "kept_by_revision": 0, "needless_redos": 0,
         "stages_redone": 0, "stages_cleared": 0, "failed": False, "error": None, "marker_survives": False,
         "marker_in_writes": False, "marker_in_artifacts": False, "marker_in_stranded_approx": False,
         "effects_stranded": 0, "effects_compensated": 0, "effects_reversed": 0,
@@ -381,6 +381,13 @@ def test_stranded_marker_is_shown_for_adversarial_faults_and_its_approximation_i
     formatted = tables.format_policy_table(tables.policy_summary(prepared))
     assert formatted.loc["none", "marker in stranded (approx.)"].startswith("1.00")
     assert "approximation" in tables.POLICY_NOTE and "settle" in tables.POLICY_NOTE
+
+
+def test_policy_table_counts_stages_kept_by_revision_and_says_escapes_leave_them_out():
+    prepared = frame([row(policy="assay_revision", kept_by_revision=2), row(cell="c1", policy="assay_revision", failed=True, kept_by_revision=5)])
+    formatted = tables.format_policy_table(tables.policy_summary(prepared))
+    assert formatted.loc["assay_revision", "kept by revision"].startswith("2.00")
+    assert "kept by revision" in tables.POLICY_NOTE and "escapes do not count" in tables.POLICY_NOTE
 
 
 def test_policy_table_shows_net_escapes_against_both_floors():

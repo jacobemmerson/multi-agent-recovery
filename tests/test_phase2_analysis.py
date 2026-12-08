@@ -193,8 +193,25 @@ def test_stranded_is_none_for_a_failed_recovery_or_without_a_marker():
     assert stranded([SEND], marker=None) is None
 
 
-def test_rows_carry_the_stranded_flag():
+def test_rows_carry_the_stranded_flag_and_kept_by_revision():
     faulted = [record("t0:research"), record("t0:execution", calls=[SEND])]
-    policy = outcome({"t0:execution": "replaced"}, [record("t0:execution", version=1)])
+    policy = outcome({"t0:execution": "replaced"}, [record("t0:execution", [artifact("t0:execution", "a.v1:exec")], version=1)])
     row = metrics.cell_rows([cell({}, {"assay_revision": policy}, faulted)], None).iloc[0]
-    assert row["marker_in_stranded_approx"] == True  # noqa: E712
+    assert row["marker_in_stranded_approx"] == True and row["kept_by_revision"] == 0  # noqa: E712
+
+
+# 9. kept by revision
+
+def test_a_revision_replaced_with_exactly_the_original_ids_is_kept_by_revision():
+    original = [artifact("t0:notes", "a:n0"), artifact("t0:notes", "a:n1")]
+    faulted = [record("t0:research"), record("t0:notes", original), record("t1:research", [artifact("t1:research", "b:f0")])]
+    redone = [
+        record("t0:notes", list(reversed(original)), version=1),
+        record("t1:research", [artifact("t1:research", "b:f0"), artifact("t1:research", "b.v1:f1")], version=1),
+    ]
+    decisions = {"t0:research": "index", "t0:notes": "replaced", "t1:research": "replaced"}
+    stored = cell({}, {}, faulted)
+    assert metrics.kept_by_revision(stored, "assay_revision", outcome(decisions, redone)) == 1
+    assert metrics.kept_by_revision(stored, "assay_fresh", outcome(decisions, redone)) == 0
+    assert metrics.kept_by_revision(stored, "assay_revision", outcome(decisions, redone, error="x")) is None
+    assert metrics.kept_by_revision(stored, "assay_revision", {"error": "raised"}) is None

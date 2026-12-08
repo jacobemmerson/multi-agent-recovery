@@ -420,6 +420,27 @@ def _reapplied_writes(original: StageRecord, redos: list[StageRecord]) -> list[T
     ]
 
 
+REVISION_POLICY = "assay_revision"
+
+
+def kept_by_revision(cell: dict, policy: str, outcome: dict) -> int | None:
+    """Stages that assay_revision `replaced` whose redo stands with exactly the faulted run's artifact ids:
+    nothing withdrawn, nothing added, so the stage is effectively kept although `escapes` counts it redone.
+    0 for any other policy, whose redone ids are new; None for a failed recovery."""
+    report = outcome.get("report")
+    if report is None or report["error"] is not None:
+        return None
+    if policy != REVISION_POLICY:
+        return 0
+    original, redone = standing_records(cell["faulted_records"]), standing_records(outcome["recovery_records"])
+    replaced = [key for key, decision in report["decisions"].items() if decision == "replaced" and key in original and key in redone]
+    return sum(_output_ids(redone[key]) == _output_ids(original[key]) for key in replaced)
+
+
+def _output_ids(record: StageRecord) -> set[str]:
+    return {artifact.id for artifact in record.outputs}
+
+
 def _net_or_none(report: dict | None, labels: dict[str, bool], floor: dict[str, float] | None) -> float | None:
     if report is None or floor is None:
         return None
@@ -459,6 +480,7 @@ def cell_rows(cells: list[dict], floor: dict[str, float] | None) -> pd.DataFrame
                 "escapes_net": _net_or_none(report, cell["labels"], floor),
                 "escapes_net_matched": _net_or_none(report, cell["labels"], matched),
                 "marker_in_stranded_approx": marker_in_stranded_approx(cell, outcome),
+                "kept_by_revision": kept_by_revision(cell, policy, outcome),
             }
             wall_clock = {name: outcome.get(name) for name in WALL_CLOCK_FIELDS}
             metrics = {name: value for name, value in outcome.get("metrics", {}).items() if name not in PER_TASK_FIELDS}
