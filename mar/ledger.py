@@ -1,7 +1,8 @@
 """Effect ledger: compares a redo's write calls with the original execution's writes.
 
-A matched write is kept (not sent again), an unmatched one is new, and original writes the redo
-did not reissue are settled by action class.
+A matched write is kept: the redo sends it again, with the original's arguments, on the restored
+environment, which holds no trace of the original. An unmatched one is new, and original writes the
+redo did not reissue are settled by action class.
 """
 
 from collections.abc import Callable
@@ -51,9 +52,11 @@ class EffectLedger:
 def settle(unmatched: list[ToolCallRecord], apply: Callable[[str, dict], str]) -> dict[str, int]:
     """Settle original writes the redo did not reissue, by class.
 
-    Compensatable effects are re-applied then compensated so the redo starts from a known state;
-    irreversible ones are re-applied and stranded. Reversible ones are undone by the environment
-    restore, so nothing is called. The compensation performs the re-application itself (see
+    Settle runs after the redo, on the environment the redo left. Compensatable effects are re-applied
+    then compensated; irreversible ones are re-applied and stranded. Reversible ones are undone by the
+    environment restore, so nothing is called. The redo runs without the original's compensatable and
+    irreversible effects present, so ids are assigned in a different order than they would be in the
+    world. The compensation performs the re-application itself (see
     `COMPENSATIONS`) and targets what it returned, not the original's recorded result: the redo may
     already hold the original's id. One that could not compensate leaves the effect stranded.
     """
