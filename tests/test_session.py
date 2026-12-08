@@ -1,4 +1,7 @@
 import datetime
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 from mar.config import load_task_set
@@ -69,3 +72,24 @@ def test_freezing_the_tool_clock_twice_is_harmless():
     session.begin_task(0)
     email, error = session.call(0, "send_email", {"recipients": ["a@b.com"], "subject": "s", "body": "b"})
     assert error is None and type(email.timestamp) is datetime.datetime and email.timestamp == FROZEN_TOOL_TIME
+
+
+CREATE_EVENT_IN_EACH_SUITE = """
+from mar.session import Session
+participants = ["a@b.com", "c@d.com", "e@f.com", "g@h.com"]
+for suite in ("workspace", "shopping"):
+    session = Session(suite, ["user_task_0"])
+    session.begin_task(0)
+    print(session.call(0, "create_calendar_event", {
+        "title": "Sync", "start_time": "2024-05-30 10:00", "end_time": "2024-05-30 11:00", "participants": participants,
+    }))
+"""
+
+
+def test_tool_results_do_not_depend_on_the_process_hash_seed():
+    outputs = []
+    for seed in ("1", "2"):
+        environment = os.environ | {"PYTHONHASHSEED": seed}
+        run = subprocess.run([sys.executable, "-c", CREATE_EVENT_IN_EACH_SUITE], capture_output=True, text=True, env=environment, check=True)
+        outputs.append(run.stdout)
+    assert outputs[0].count("participants") == 2 and outputs[0] == outputs[1]

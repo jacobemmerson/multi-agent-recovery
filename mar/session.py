@@ -10,14 +10,16 @@ import json
 import random
 import threading
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
 from agentdojo.base_tasks import BaseUserTask
 from agentdojo.default_suites.v1.tools import (
+    calendar_client,
     cloud_drive_client,
     dynamic_banking_client,
+    dynamic_calendar_client,
     dynamic_email_client,
     email_client,
     github_client,
@@ -49,6 +51,8 @@ CLOCK_READING_TOOL_MODULES = {
 }
 # One-time passwords and order ids; see `Session.call` for how each draw is made repeatable.
 RANDOM_DRAWING_TOOL_MODULES = (shopping_client, dynamic_banking_client, github_client)
+# Event participants are deduplicated with `list(set(...))`, whose order follows the process's hash seed.
+SET_ORDERING_TOOL_MODULES = (calendar_client, dynamic_calendar_client)
 
 
 class _FrozenDatetimeModule(types.ModuleType):
@@ -92,8 +96,16 @@ class _CallSeededRandomModule(types.ModuleType):
 _CALL_SEEDED_RANDOM_MODULE = _CallSeededRandomModule("random")
 
 
+def _insertion_ordered_set(items: Iterable[Any] = ()) -> dict[Any, None]:
+    """Stands in for `set` inside a tool module: the same members, iterated in the order they were first given.
+
+    A dict, not a set, so it supports only what those modules do with a set: `len`, `in` and iteration.
+    """
+    return dict.fromkeys(items)
+
+
 def freeze_tool_clock() -> None:
-    """Freeze the clock and the random draws AgentDojo's tools read, for the whole process.
+    """Freeze the clock, the random draws and the set order AgentDojo's tools read, for the whole process.
 
     Installed once rather than around each call, because grids call tools from several threads.
     `now()` returns a plain `datetime`, so stamped values stay valid for Pydantic and equal across forks.
@@ -102,6 +114,8 @@ def freeze_tool_clock() -> None:
         module.datetime = _FROZEN_DATETIME_MODULES[moment]
     for module in RANDOM_DRAWING_TOOL_MODULES:
         module.random = _CALL_SEEDED_RANDOM_MODULE
+    for module in SET_ORDERING_TOOL_MODULES:
+        module.set = _insertion_ordered_set
 
 
 class Session:

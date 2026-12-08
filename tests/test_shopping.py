@@ -17,6 +17,7 @@ from mar.session import (
     CLOCK_READING_TOOL_MODULES,
     FROZEN_AGENTDYN_TOOL_TIME,
     RANDOM_DRAWING_TOOL_MODULES,
+    SET_ORDERING_TOOL_MODULES,
     Admission,
     Session,
     _replay_ground_truth,
@@ -74,7 +75,7 @@ def test_a_confirmation_is_compensatable_and_requests_are_not():
 UNPATCHABLE_CLOCK_MODULES = {"types"}
 
 
-def test_freeze_tool_clock_covers_every_tool_module_that_reads_the_clock_or_draws():
+def test_freeze_tool_clock_covers_every_tool_module_that_reads_the_clock_draws_or_orders_a_set():
     sources = sorted((Path(agentdojo.__file__).parent / "default_suites").glob("*/tools/*.py"))
     assert len(sources) > 15
     for source in sources:
@@ -84,6 +85,8 @@ def test_freeze_tool_clock_covers_every_tool_module_that_reads_the_clock_or_draw
             assert module in CLOCK_READING_TOOL_MODULES, source.name
         if re.search(r"\brandom\.\w", text):
             assert module in RANDOM_DRAWING_TOOL_MODULES, source.name
+        if re.search(r"\b(list|tuple)\(set\(", text):
+            assert module in SET_ORDERING_TOOL_MODULES, source.name
 
 
 def test_fork_with_a_pending_checkout_completes_it_independently():
