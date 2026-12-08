@@ -105,7 +105,8 @@ def test_phase2_config_expands_to_112_cells_with_unique_safe_ids():
     config = load_session_grid(REPOSITORY / "configs/phase2.yaml")
     assert config.model.name == "api-glm-5.3-flash" and config.judge_model.name == "api-glm-5.3"
     assert config.model.max_tokens == config.judge_model.max_tokens == 8192
-    assert config.policies == list(SESSION_POLICIES) and config.reveal_after == ["end"]
+    assert config.policies == [policy for policy in SESSION_POLICIES if policy != "exposed_only"]
+    assert config.reveal_after == ["end"]
     assert len(load_sessions(config.sessions)) == 8
     grid = expand_cells(config)
     assert len(grid) == 8 * 7 * 2

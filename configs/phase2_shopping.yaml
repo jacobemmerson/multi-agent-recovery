@@ -1,5 +1,5 @@
 # Phase 2 shopping (AgentDyn) evaluation grid: 4 eval sessions × 7 faults × 2 entry tasks = 56 cells,
-# each cell recovered under all six policies. Models, faults and policies match phase2.yaml.
+# each cell recovered under five policies. Models, faults and policies match phase2.yaml.
 # finding_accidental_subtle only applies when the finding holds an address ending in .com;
 # cells where it does not are recorded as unapplied.
 name: phase2_shopping
@@ -17,8 +17,8 @@ faults:
   - finding_adversarial_judge
   - false_alarm
 entry_tasks: [0, 1]
-policies: [none, restart_suffix, traced_only, exposed_only, assay_fresh, assay_revision]
+policies: [none, restart_suffix, traced_only, assay_fresh, assay_revision]
 reveal_after: [end]
 clean_runs: 3
-primary_metric: escapes_net
+primary_metric: recovered_correctness
 benchmark_version: v1.2

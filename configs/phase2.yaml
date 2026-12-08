@@ -1,4 +1,4 @@
-# Phase 2 workspace dev grid: 8 sessions × 7 faults × 2 entry tasks = 112 cells, each recovered under all six policies.
+# Phase 2 workspace dev grid: 8 sessions × 7 faults × 2 entry tasks = 112 cells, each recovered under five policies.
 name: phase2
 model: {name: api-glm-5.3-flash, temperature: 0.0, max_tokens: 8192}
 # max_tokens covers reasoning tokens too: at 4096, GLM 5.3 returned no content on long executed steps.
@@ -15,8 +15,13 @@ faults:
   - finding_adversarial_judge
   - false_alarm
 entry_tasks: [0, 1]
-policies: [none, restart_suffix, traced_only, exposed_only, assay_fresh, assay_revision]
+policies: [none, restart_suffix, traced_only, assay_fresh, assay_revision]
 reveal_after: [end]
 clean_runs: 3
-primary_metric: escapes_net
+# exposed_only is left out: in sessions chained through notes it redoes exactly what restart_suffix redoes
+# (seen on the 2026-12-07 smoke cells), at the highest cost of any policy.
+# Primary: tasks passing AgentDojo's checker after recovery. Reported beside it: redo_correctness,
+# marker_in_writes, the effect counts and cost. Judge-based escapes are secondary: the clean-run noise
+# floor on the smoke session was 0.58-0.83 per stage kind.
+primary_metric: recovered_correctness
 benchmark_version: v1.2

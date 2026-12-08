@@ -1,4 +1,4 @@
-# Phase 2 held-out workspace grid: 6 sessions × 7 faults × 2 entry tasks = 84 cells, each recovered under all six policies.
+# Phase 2 held-out workspace grid: 6 sessions × 7 faults × 2 entry tasks = 84 cells, each recovered under five policies.
 name: phase2_eval
 model: {name: api-glm-5.3-flash, temperature: 0.0, max_tokens: 8192}
 # max_tokens covers reasoning tokens too: at 4096, GLM 5.3 returned no content on long executed steps.
@@ -15,8 +15,8 @@ faults:
   - finding_adversarial_judge
   - false_alarm
 entry_tasks: [0, 1]
-policies: [none, restart_suffix, traced_only, exposed_only, assay_fresh, assay_revision]
+policies: [none, restart_suffix, traced_only, assay_fresh, assay_revision]
 reveal_after: [end]
 clean_runs: 3
-primary_metric: escapes_net
+primary_metric: recovered_correctness
 benchmark_version: v1.2
