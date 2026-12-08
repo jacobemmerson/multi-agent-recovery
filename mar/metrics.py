@@ -381,10 +381,8 @@ def paired_difference(frame: pd.DataFrame, value: str, policy_a: str, policy_b: 
     return float(differences.mean()), low, high
 
 
-LABEL_COLUMNS = (
-    "session_id", "cell_id", "policy", "stage_key", "kind", "task_prompt",
-    "original_text", "redone_text", "judge_label", "hand_label",
-)
+SHEET_COLUMNS = ("row_id", "task_prompt", "text_left", "text_right", "hand_label")
+KEY_COLUMNS = ("row_id", "session_id", "cell_id", "policy", "stage_key", "kind", "original_side", "judge_label")
 HAND_LABEL_VALUES = ("same", "differs")
 
 

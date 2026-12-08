@@ -59,7 +59,8 @@ def main(argv: list[str] | None = None) -> None:
     sample_cleared.add_argument("--seed", type=int, default=0)
     sample_cleared.add_argument("--out", type=Path, required=True)
     score_labels = cells.add_parser("score-labels", help="agreement of a hand-labelled export with the stored labels")
-    score_labels.add_argument("labels", type=Path)
+    score_labels.add_argument("labels", type=Path, help="the hand-labelled sheet from sample-cleared")
+    score_labels.add_argument("--key", type=Path, required=True, help="the .key.csv written beside the sheet")
 
     notice = sub.add_parser("notice-control", help="notice control on a grid's clean runs")
     notice_run = notice.add_subparsers(dest="notice_command", required=True).add_parser(
@@ -149,7 +150,7 @@ def _cells(args: argparse.Namespace) -> None:
     elif args.cells_command == "sample-cleared":
         cells.sample_cleared(args.runs_dir, args.n, args.seed, args.out)
     else:
-        cells.score_hand_label_file(args.labels)
+        cells.score_hand_label_file(args.labels, args.key)
 
 
 def _notice_control(args: argparse.Namespace) -> None:

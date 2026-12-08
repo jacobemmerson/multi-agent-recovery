@@ -11,6 +11,7 @@ import hashlib
 import itertools
 import json
 import os
+import random
 import tempfile
 import time
 from collections.abc import Callable
@@ -40,7 +41,8 @@ from mar.faults import FaultTemplate, load_templates
 from mar.llm import EndpointError, LLMClient, OpenAICompatibleClient
 from mar.judge import stage_text
 from mar.metrics import (
-    LABEL_COLUMNS,
+    KEY_COLUMNS,
+    SHEET_COLUMNS,
     cell_metrics,
     cell_rows,
     contamination_labels,
@@ -574,21 +576,45 @@ def cleared_stages(grid_dir: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def key_path(sheet: Path) -> Path:
+    return sheet.with_suffix(".key.csv")
+
+
 def sample_cleared(grid_dir: Path, n: int, seed: int, out: Path) -> int:
-    """Write `n` cleared stages, stratified, to a CSV with an empty `hand_label` column; returns how many."""
+    """Write `n` cleared stages for blind labelling; returns how many.
+
+    The sheet at `out` holds the prompt and the two texts in a seeded random left/right order, so a labeller
+    cannot tell the original from the redo, and shows neither the judge's label nor the policy. The key
+    beside it (`key_path`) holds what was hidden, joined on `row_id`.
+    """
     available = cleared_stages(grid_dir)
     sample = stratified_sample(available, n, seed)
-    frame = pd.DataFrame(sample, columns=list(LABEL_COLUMNS)).fillna({"hand_label": ""})
+    rng = random.Random(seed)
+    rng.shuffle(sample)
+    sheet, key = [], []
+    for number, row in enumerate(sample):
+        original_left = rng.random() < 0.5
+        left, right = (row["original_text"], row["redone_text"]) if original_left else (row["redone_text"], row["original_text"])
+        row_id = f"r{number:03d}"
+        sheet.append({"row_id": row_id, "task_prompt": row["task_prompt"], "text_left": left, "text_right": right, "hand_label": ""})
+        key.append({name: row.get(name) for name in KEY_COLUMNS} | {"row_id": row_id, "original_side": "left" if original_left else "right"})
     out.parent.mkdir(parents=True, exist_ok=True)
-    frame.to_csv(out, index=False)
+    pd.DataFrame(sheet, columns=list(SHEET_COLUMNS)).to_csv(out, index=False)
+    pd.DataFrame(key, columns=list(KEY_COLUMNS)).to_csv(key_path(out), index=False)
     note = f"; only {len(available)} cleared stages available, all exported" if len(available) < n else ""
-    print(f"wrote {len(sample)} of {len(available)} cleared stages to {out}{note}")
+    print(f"wrote {len(sample)} of {len(available)} cleared stages to {out} and its key to {key_path(out)}{note}")
     return len(sample)
 
 
-def score_hand_label_file(path: Path) -> dict:
-    """Print and return the agreement of a hand-labelled CSV with the stored labels."""
-    score = score_hand_labels(pd.read_csv(path, dtype=str, keep_default_na=False))
+def score_hand_label_file(sheet: Path, key: Path) -> dict:
+    """Print and return the agreement of a hand-labelled sheet with the stored labels in its key."""
+    labelled = pd.read_csv(sheet, dtype=str, keep_default_na=False)
+    stored = pd.read_csv(key, dtype=str, keep_default_na=False)
+    unknown = sorted(set(labelled["row_id"]) - set(stored["row_id"]))
+    if unknown:
+        raise ValueError(f"rows missing from the key: {unknown}")
+    joined = labelled[["row_id", "hand_label"]].merge(stored[["row_id", "judge_label"]], on="row_id")
+    score = score_hand_labels(joined)
     agreement = "n/a" if score["agreement"] is None else f"{score['agreement']:.2f} ({score['agreed']}/{score['labelled']})"
     print(f"labelled {score['labelled']}, unlabelled {score['unlabelled']}; agreement with the stored label: {agreement}")
     print(f"cleared stages a human judged differs, confirmed escapes: {score['confirmed_escapes']}")
