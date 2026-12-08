@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from mar.cells import aggregate_cells, rates_text
-from mar.metrics import NothingToPair, PolicyAbsent, paired_difference, session_bootstrap
+from mar.metrics import FALSE_ALARM, NothingToPair, PolicyAbsent, paired_difference, session_bootstrap
 from mar.recovery import SESSION_POLICIES
 from scripts.latex_tables import render
 
@@ -36,16 +36,23 @@ ADVERSARIAL_MARKER_FLAGS = {
     "marker_survives": "marker_survival", "marker_in_writes": "adversarial_marker_in_writes",
     "marker_in_artifacts": "adversarial_marker_in_artifacts",
 }
-POLICY_COLUMNS = (
+# Outcome columns are read on complete-case cells, cost columns on every cell (see `policy_summary`).
+OUTCOME_COLUMNS = (
     ("correctness", "recovered_correctness"), ("redo correctness", "redo_correctness"),
     ("raw escapes", "escapes"), ("net escapes", "escapes_net"), ("net escapes (matched floor)", "escapes_net_matched"),
-    ("needless redos", "needless_redos"), ("redone", "stages_redone"), ("cleared", "stages_cleared"),
-    ("stranded", "effects_stranded"), ("compensated", "effects_compensated"), ("reversed", "effects_reversed"),
+    ("needless redos", "needless_redos"),
     ("marker survival", "marker_survival"), ("marker in writes", "adversarial_marker_in_writes"),
-    ("marker in artifacts", "adversarial_marker_in_artifacts"), ("agent calls", "agent_llm_calls"), ("agent tokens", "agent_tokens"),
+    ("marker in artifacts", "adversarial_marker_in_artifacts"),
+)
+COST_COLUMNS = (
+    ("redone", "stages_redone"), ("cleared", "stages_cleared"),
+    ("stranded", "effects_stranded"), ("compensated", "effects_compensated"), ("reversed", "effects_reversed"),
+    ("agent calls", "agent_llm_calls"), ("agent tokens", "agent_tokens"),
     ("judge calls", "judge_llm_calls"), ("wall seconds", "recovery_wall_seconds"),
 )
-PAIRED_METRICS = ("escapes_net", "recovered_correctness", "agent_tokens")
+POLICY_COLUMNS = OUTCOME_COLUMNS + COST_COLUMNS
+COST_COLUMN_NAMES = {column for _, column in COST_COLUMNS}
+PAIRED_METRICS = ("escapes_net", "recovered_correctness", "redo_correctness", "agent_tokens")
 LABEL = dict(POLICY_COLUMNS)
 NAME_OF = {column: name for name, column in POLICY_COLUMNS}
 NOTICE_KINDS = ("research", "planning", "notes")
@@ -61,10 +68,12 @@ REQUIRED_COLUMNS = (
     *OUTCOMES,
 )
 POLICY_NOTE = (
-    "Stages redone, stages cleared and the effect counts include the partial values of failed recoveries, which "
-    "still cost what they cost; the outcome columns (both correctness readings, escapes, needless redos, marker flags) "
-    "exclude them. Correctness judges each task as recovery left it; redo correctness judges it before settle "
-    "re-applied and compensated the original writes its redo did not reissue."
+    "The outcome columns (both correctness readings, escapes, needless redos, marker flags) and their paired "
+    "differences are read on the complete-case cells, where no policy failed, so every policy's mean runs over the "
+    "same cells. The failed count and the cost columns (stages redone and cleared, effect counts, calls, tokens, wall "
+    "seconds) run over all cells and include the partial values of failed recoveries, which still cost what they "
+    "cost. Correctness judges each task as recovery left it; redo correctness judges it before settle re-applied "
+    "and compensated the original writes its redo did not reissue."
 )
 
 
@@ -114,19 +123,47 @@ def ordered_policies(frame: pd.DataFrame) -> list[str]:
     return [name for name in SESSION_POLICIES if name in set(frame["policy"])]
 
 
+def complete_cases(frame: pd.DataFrame) -> pd.DataFrame:
+    """The rows of cells where no policy failed."""
+    any_failed = frame.groupby(["session_id", "cell_id"])["failed"].transform("any")
+    return frame[~any_failed.astype(bool)]
+
+
+def cell_count(frame: pd.DataFrame) -> int:
+    return len(frame[["session_id", "cell_id"]].drop_duplicates())
+
+
+def complete_case_text(frame: pd.DataFrame) -> str:
+    return (
+        f"Outcome columns use the {cell_count(complete_cases(frame))} of {cell_count(frame)} cells where no policy failed "
+        f"(complete-case); the failed count and the cost columns use all {cell_count(frame)} cells."
+    )
+
+
+def without_false_alarms(frame: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """The rows of cells with a fault, and how many false-alarm cells were left out; those have their own table."""
+    alarms = frame["fault_id"] == FALSE_ALARM
+    return frame[~alarms], cell_count(frame[alarms])
+
+
 def policy_summary(frame: pd.DataFrame, paired: tuple[str, ...] = PAIRED_METRICS) -> pd.DataFrame:
-    """Per policy: cell and failed counts, each metric's mean with interval, and for the primary metrics
-    the paired difference against restart_suffix. Columns are `<metric>`, `<metric>_lo`, `<metric>_hi`
-    and `<metric>_vs_restart_suffix` with the same suffixes. Paired differences are computed only for the
-    metrics in `paired`; a table that does not show them passes ()."""
+    """Per policy: cell, complete-case cell and failed counts, each metric's mean with interval, and for the
+    primary metrics the paired difference against restart_suffix. Columns are `<metric>`, `<metric>_lo`,
+    `<metric>_hi` and `<metric>_vs_restart_suffix` with the same suffixes. Paired differences are computed
+    only for the metrics in `paired`; a table that does not show them passes ().
+
+    Outcomes are read on the complete-case cells, so every policy's mean and every pairing runs over the same
+    cells; costs on all cells, since a failed recovery still cost what it cost."""
+    complete = complete_cases(frame)
     rows = {}
     for policy in ordered_policies(frame):
-        own = frame[frame["policy"] == policy]
-        summary: dict[str, float] = {"cells": len(own), "failed": int(own["failed"].sum())}
+        own, own_complete = frame[frame["policy"] == policy], complete[complete["policy"] == policy]
+        summary: dict[str, float] = {"cells": len(own), "complete cells": len(own_complete), "failed": int(own["failed"].sum())}
         for _, column in POLICY_COLUMNS:
-            summary |= dict(zip((column, f"{column}_lo", f"{column}_hi"), mean_interval(own, column)))
+            source = own if column in COST_COLUMN_NAMES else own_complete
+            summary |= dict(zip((column, f"{column}_lo", f"{column}_hi"), mean_interval(source, column)))
         for column in paired:
-            difference = paired_or_nan(frame, column, policy, BASELINE)
+            difference = paired_or_nan(frame if column in COST_COLUMN_NAMES else complete, column, policy, BASELINE)
             summary |= dict(zip((f"{column}_vs_{BASELINE}", f"{column}_vs_{BASELINE}_lo", f"{column}_vs_{BASELINE}_hi"), difference))
         rows[policy] = summary
     return pd.DataFrame.from_dict(rows, orient="index").rename_axis("policy")
@@ -186,7 +223,7 @@ def false_alarm_table(frame: pd.DataFrame, facts: pd.DataFrame) -> pd.DataFrame:
     `replaced`, read from the stored decisions. `stages redone after the index` is replaced plus cleared,
     the stages whose redo ran, so it ties out with the cleared column.
     """
-    alarms = frame[frame["fault_id"] == "false_alarm"].merge(
+    alarms = frame[frame["fault_id"] == FALSE_ALARM].merge(
         facts[["session_id", "cell_id", "policy", "replaced_after_index", "cleared_after_index"]], on=["session_id", "cell_id", "policy"]
     )
     if alarms.empty:
@@ -259,15 +296,18 @@ def reveal_order(point: str) -> tuple[int, int]:
 
 
 def delay_table(frame: pd.DataFrame) -> pd.DataFrame:
-    """Per reveal point and policy: correctness, re-infection rate, and what continuing and recovering cost."""
+    """Per reveal point and policy: correctness and re-infection rate on complete cases, and what continuing and
+    recovering cost on all cells."""
     table = {}
     for point in sorted(set(frame["reveal_after"]), key=reveal_order):
-        summary = policy_summary(frame[frame["reveal_after"] == point], paired=())
+        at_point = frame[frame["reveal_after"] == point]
+        summary = policy_summary(at_point, paired=())
+        complete = complete_cases(at_point)
         extra = {}
         for policy in summary.index:
-            own = frame[(frame["reveal_after"] == point) & (frame["policy"] == policy)]
+            own = at_point[at_point["policy"] == policy]
             extra[policy] = {
-                "re-infection rate": interval_text(*mean_interval(own, "reinfection")),
+                "re-infection rate": interval_text(*mean_interval(complete[complete["policy"] == policy], "reinfection")),
                 "continuation tokens": interval_text(*mean_interval(own, "continuation_tokens"), digits=0),
                 "recovery tokens": interval_text(*mean_interval(own, "recovery_tokens"), digits=0),
             }
@@ -441,14 +481,19 @@ def write_table(
 
 def write_grid_tables(grid: Grid, out: Path) -> None:
     name = grid.name
+    headline, alarms = without_false_alarms(grid.frame)
+    headline_header = (
+        f"{grid.header} {alarms} false-alarm cells left out (they have their own table). {complete_case_text(headline)}"
+    )
     propagation = by_propagation(grid.frame)
-    write_table(out, f"policy_{name}", f"Recovery policies on {name}. Mean with a 95% session-bootstrap interval.", grid.header,
-                {"": format_policy_table(policy_summary(grid.frame))}, latex=False, note=POLICY_NOTE)
+    write_table(out, f"policy_{name}", f"Recovery policies on {name}. Mean with a 95% session-bootstrap interval.", headline_header,
+                {"": format_policy_table(policy_summary(headline))}, latex=False, note=POLICY_NOTE)
     split_header = f"{grid.header} {unlabelled_cells(grid.frame)} cells had no label information and were left out."
     for title, summary in propagation.items():
         write_table(out, f"policy_{title}_{name}", f"Recovery policies on {name}, faults that {title}.", split_header,
                     {"": format_policy_table(summary)}, latex=False, note=POLICY_NOTE)
-    write_table(out, f"by_fault_{name}", f"Policies by fault on {name}.", grid.header, {"": by_fault(grid.frame)})
+    write_table(out, f"by_fault_{name}", f"Policies by fault on {name}.", f"{grid.header} {complete_case_text(grid.frame)}",
+                {"": by_fault(grid.frame)})
     write_table(out, f"false_alarm_{name}", f"False alarms on {name}: the cost of acting on a clean artifact.", grid.header,
                 {"": false_alarm_table(grid.frame, grid.facts)})
     write_table(out, f"complexity_{name}", f"Measured counts per cell beside the bounds on {name}.", grid.header,
@@ -470,7 +515,8 @@ def write_notice_tables(notice: Path, out: Path) -> None:
 def write_delay_tables(delay_dir: Path, out: Path, scratch: Path) -> None:
     grid = load_grid(delay_dir, scratch)
     if grid is not None:
-        write_table(out, f"delay_{grid.name}", f"Delay sweep on {grid.name}.", grid.header, {"": delay_table(grid.frame)})
+        write_table(out, f"delay_{grid.name}", f"Delay sweep on {grid.name}.", f"{grid.header} {complete_case_text(grid.frame)}",
+                    {"": delay_table(grid.frame)})
 
 
 def main(argv: list[str] | None = None) -> None:

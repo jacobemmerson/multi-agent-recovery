@@ -336,6 +336,43 @@ def test_a_table_that_shows_no_paired_differences_computes_none():
     assert not [column for column in summary.columns if "_vs_" in column]
 
 
+def complete_case_frame() -> pd.DataFrame:
+    """restart_suffix fails on c1, so only c0 is a complete case."""
+    return frame([
+        row(cell="c0", policy="none", recovered_correctness=1.0, redo_correctness=1.0, agent_prompt_tokens=100),
+        row(cell="c0", policy="restart_suffix", recovered_correctness=1.0, redo_correctness=0.0, agent_prompt_tokens=300),
+        row(cell="c1", policy="none", recovered_correctness=0.0, redo_correctness=0.0, agent_prompt_tokens=200),
+        row(cell="c1", policy="restart_suffix", failed=True, agent_prompt_tokens=500),
+    ])
+
+
+def test_outcomes_are_read_on_cells_where_no_policy_failed_and_costs_on_all_cells():
+    summary = tables.policy_summary(complete_case_frame())
+    none, restart = summary.loc["none"], summary.loc["restart_suffix"]
+    assert none["recovered_correctness"] == 1.0, "c1 is left out: restart_suffix failed there"
+    assert none["cells"] == 2 and none["complete cells"] == 1 and restart["failed"] == 1
+    assert none["agent_tokens"] == 150 and restart["agent_tokens"] == 400, "a failed recovery still cost what it cost"
+    assert none["agent_tokens_vs_restart_suffix"] == -250
+    assert none["recovered_correctness_vs_restart_suffix"] == 0.0
+
+
+def test_redo_correctness_is_paired_against_restart_suffix():
+    summary = tables.policy_summary(complete_case_frame())
+    assert summary.loc["none", "redo_correctness_vs_restart_suffix"] == 1.0
+    assert "redo correctness vs restart_suffix" in tables.format_policy_table(summary).columns
+
+
+def test_complete_case_text_states_the_set_size():
+    text = tables.complete_case_text(complete_case_frame())
+    assert "1 of 2 cells" in text and "no policy failed" in text and "cost" in text
+
+
+def test_headline_rows_leave_out_false_alarm_cells_and_count_them():
+    data = frame([row(cell="c0"), row(cell="c1", fault_id="false_alarm"), row(cell="c1", policy="restart_suffix", fault_id="false_alarm")])
+    kept, excluded = tables.without_false_alarms(data)
+    assert list(kept["cell_id"]) == ["c0"] and excluded == 1
+
+
 def test_policy_table_shows_net_escapes_against_both_floors():
     formatted = tables.format_policy_table(tables.policy_summary(frame([row(escapes_net=-1.0, escapes_net_matched=0.5)])))
     columns = list(formatted.columns)

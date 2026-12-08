@@ -31,6 +31,8 @@ def test_tables_script_writes_every_table_for_a_grid_notice_parquet_and_delay_sw
         assert expected in written, expected
     policy = (out / "policy_grid.md").read_text()
     assert policy.startswith("# Recovery policies on grid") and "Grid grid: 2 cells, 2 applied" in policy
+    assert "1 false-alarm cells left out" in policy and "complete-case" in policy
+    assert "| none | 1 | 0 |" in policy, "one cell per policy: the false alarm is left out"
     assert all(name in policy for name in ALL_POLICIES) and "restart_suffix" in policy
     assert r"\begin{tabular}" in (out / "by_fault_grid.tex").read_text()
     assert "Traceback" not in capsys.readouterr().out
