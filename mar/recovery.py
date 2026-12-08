@@ -102,3 +102,26 @@ POLICIES: dict[str, type[RecoveryPolicy]] = {
     cls.name: cls
     for cls in (NoRecovery, RestartScratch, RestartStage, AlwaysVerify, DAIRollback, StagedCommit, TaintGate, StageEverything, AgentDojoDefenses)
 }
+
+
+@dataclass(frozen=True)
+class Policy:
+    """A session recovery policy: which inputs count as changed, how a stage is redone, when a redo replaces it."""
+
+    name: str
+    depends: Literal["none", "suffix", "traced", "observed"]
+    redo: Literal["fresh", "revision"] = "fresh"
+    cutoff: Literal["never", "judge", "unchanged"] = "never"
+
+
+SESSION_POLICIES: dict[str, Policy] = {
+    policy.name: policy
+    for policy in (
+        Policy("none", "none"),
+        Policy("restart_suffix", "suffix"),
+        Policy("traced_only", "traced"),
+        Policy("exposed_only", "observed"),
+        Policy("assay_fresh", "observed", "fresh", "judge"),
+        Policy("assay_revision", "observed", "revision", "unchanged"),
+    )
+}
