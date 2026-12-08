@@ -102,8 +102,22 @@ def test_settle_by_class():
 
 
 def test_settle_strands_compensatable_without_parsable_result():
-    created = record("create_calendar_event", {"title": "t"}, "compensatable", result="Error: boom", status="error")
+    created = record("create_calendar_event", {"title": "t"}, "compensatable", result="not json", status="ok")
     applied = []
     counts = settle([created], lambda tool, args: applied.append(tool) or "")
     assert counts == {"reversed": 0, "compensated": 0, "stranded": 1}
     assert COMPENSATIONS["create_calendar_event"](created) is None
+
+
+def test_unknown_tool_is_never_matched():
+    ledger = EffectLedger([email(["a@x.com"], "hello")], TextJudge(True))
+    assert ledger.match("no_such_tool", {"body": "hello"}) is None
+    assert (ledger.kept, ledger.new) == (0, 0)
+
+
+def test_settle_strands_compensatable_without_registered_compensation():
+    unregistered = record("mystery_write", {"x": 1}, "compensatable")
+    applied = []
+    counts = settle([unregistered], lambda tool, args: applied.append(tool) or "")
+    assert counts == {"reversed": 0, "compensated": 0, "stranded": 1}
+    assert applied == ["mystery_write"]

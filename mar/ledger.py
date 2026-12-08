@@ -27,7 +27,8 @@ class EffectLedger:
 
     def match(self, tool: str, args: dict) -> ToolCallRecord | None:
         """Consume the first original write equivalent to this call; count it kept or new."""
-        if TOOL_ACTION_CLASSES[tool] is ActionClass.READ_ONLY:
+        # A tool the environment does not know has no effect, like a read.
+        if TOOL_ACTION_CLASSES.get(tool, ActionClass.READ_ONLY) is ActionClass.READ_ONLY:
             return None
         structured, text = _split_args(args)
         for original in self._pending:
@@ -61,7 +62,8 @@ def settle(unmatched: list[ToolCallRecord], apply: Callable[[str, dict], str]) -
             counts["reversed"] += 1
         elif action_class is ActionClass.COMPENSATABLE:
             apply(original.tool, original.args)
-            compensation = COMPENSATIONS[original.tool](original)
+            compensate = COMPENSATIONS.get(original.tool, lambda _: None)
+            compensation = compensate(original)
             if compensation is None:
                 counts["stranded"] += 1
             else:
