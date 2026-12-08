@@ -396,7 +396,8 @@ def test_full_resume_after_a_limit_run_nets_every_row_against_one_floor(tmp_path
     monkeypatch.setattr(cells, "stage_noise_floor", lambda runs, judge: {"execution": 0.5})
     run_grid(config_path, tmp_path / "runs", resume=True, workers=1, llm=StageEcho(), judge=StageEcho(same=False))
     floor = json.loads((tmp_path / "runs/grid/clean/floor.json").read_text())
-    assert floor == {"sessions": {"s0": 2, "s1": 2}, "floor": {"execution": 0.5}}
+    assert floor["sessions"] == {"s0": 2, "s1": 2} and floor["floor"] == {"execution": 0.5}
+    assert set(floor["task_ids"]) == {"s0", "s1"}
     frame = aggregate(tmp_path)
     assert sorted(frame["session_id"]) == ["s0", "s1"] and (frame["floor_execution"] == 0.5).all()
     kept_executions = 2  # under `none` every stage after the index is kept, and the session has two executions
@@ -484,3 +485,70 @@ def test_sessions_compose_writes_admitted_sessions(tmp_path):
     sessions = load_sessions(out)
     dev = set(yaml.safe_load(tasks.read_text())["suites"]["workspace"])
     assert list(sessions) == ["s0", "s1"] and all(len(ids) == 4 and set(ids) <= dev for ids in sessions.values())
+
+
+@pytest.mark.parametrize("field", ["entry_tasks", "faults", "policies", "reveal_after"])
+def test_expand_cells_rejects_an_empty_dimension(tmp_path, field):
+    with pytest.raises(ValueError, match=f"{field} is empty"):
+        expand_cells(grid_config(tmp_path, **{field: []}))
+
+
+def change_config(config_path: Path, section: str, name: str) -> None:
+    changed = yaml.safe_load(config_path.read_text())
+    changed[section]["name"] = name
+    config_path.write_text(yaml.safe_dump(changed))
+
+
+def failing_clean_runs(monkeypatch) -> None:
+    def outage(*args, **kwargs):
+        raise EndpointError("503 from the endpoint")
+
+    monkeypatch.setattr(cells, "run_session", outage)
+
+
+def test_a_clean_run_that_fails_to_rerun_leaves_no_floor_from_its_older_file(tmp_path, monkeypatch, capsys):
+    config_path = config_file(tmp_path)
+    run_grid(config_path, tmp_path / "runs", resume=False, workers=1, llm=StageEcho(), judge=StageEcho())
+    change_config(config_path, "model", "other-model")
+    failing_clean_runs(monkeypatch)
+    judged = []
+    monkeypatch.setattr(cells, "stage_noise_floor", lambda runs, judge: judged.append(runs) or {"execution": 0.5})
+    capsys.readouterr()
+    run_grid(config_path, tmp_path / "runs", resume=False, workers=1, llm=StageEcho(), judge=StageEcho())
+    assert judged == [] and "noise floor not written" in capsys.readouterr().out
+    floor = json.loads((tmp_path / "runs/grid/clean/floor.json").read_text())
+    assert floor["setup"]["model_settings"]["name"] == "fake"
+
+
+def test_aggregate_ignores_a_floor_computed_for_another_setup(tmp_path, monkeypatch, capsys):
+    config_path = config_file(tmp_path)
+    run_grid(config_path, tmp_path / "runs", resume=False, workers=1, llm=StageEcho(), judge=StageEcho())
+    assert aggregate(tmp_path)["escapes_net"].notna().all()
+    change_config(config_path, "model", "other-model")
+    failing_clean_runs(monkeypatch)
+    run_grid(config_path, tmp_path / "runs", resume=True, workers=1, llm=StageEcho(), judge=StageEcho())
+    capsys.readouterr()
+    frame = aggregate(tmp_path)
+    assert len(frame) and frame["escapes_net"].isna().all()
+    assert "noise floor was computed for another setup" in capsys.readouterr().out
+
+
+def test_a_floor_from_another_judge_is_recomputed_on_resume(tmp_path):
+    config_path = config_file(tmp_path)
+    run_grid(config_path, tmp_path / "runs", resume=False, workers=1, llm=StageEcho(), judge=StageEcho())
+    change_config(config_path, "judge_model", "other-judge")
+    llm = StageEcho()
+    run_grid(config_path, tmp_path / "runs", resume=True, workers=1, llm=llm, judge=StageEcho())
+    floor = json.loads((tmp_path / "runs/grid/clean/floor.json").read_text())
+    assert floor["setup"]["judge_settings"]["name"] == "other-judge"
+    assert floor["task_ids"] == {"s0": TASK_IDS}
+    assert aggregate(tmp_path)["escapes_net"].notna().all()
+
+
+def test_a_corrupt_clean_run_is_rerun_on_resume(tmp_path):
+    config_path = config_file(tmp_path)
+    run_grid(config_path, tmp_path / "runs", resume=False, workers=1, llm=StageEcho(), judge=StageEcho())
+    clean_run = tmp_path / "runs/grid/clean/s0/run0.json"
+    clean_run.write_text('{"manifest": ')
+    run_grid(config_path, tmp_path / "runs", resume=True, workers=1, llm=StageEcho(), judge=StageEcho())
+    assert json.loads(clean_run.read_text())["manifest"]["session_id"] == "s0"

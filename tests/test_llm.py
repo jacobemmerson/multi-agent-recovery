@@ -106,3 +106,32 @@ def test_deterministic_api_errors_are_not_endpoint_errors():
     error = _status_error(openai.BadRequestError, 400)
     with pytest.raises(openai.BadRequestError):
         OpenAICompatibleClient("m", client=_raising_openai(error)).complete([])
+
+
+def test_auth_timeout_and_conflict_statuses_raise_endpoint_error():
+    """An expired key mid-run must fail the cell so --resume reruns it, not become agent stage errors."""
+    import openai
+    import pytest
+
+    from mar.llm import EndpointError
+
+    failing = [
+        _status_error(openai.AuthenticationError, 401),
+        _status_error(openai.PermissionDeniedError, 403),
+        _status_error(openai.APIStatusError, 408),
+        _status_error(openai.ConflictError, 409),
+    ]
+    for error in failing:
+        with pytest.raises(EndpointError) as raised:
+            OpenAICompatibleClient("m", client=_raising_openai(error)).complete([])
+        assert raised.value.__cause__ is error
+
+
+def test_not_found_and_unprocessable_statuses_are_not_endpoint_errors():
+    import openai
+    import pytest
+
+    for cls, status in ((openai.NotFoundError, 404), (openai.UnprocessableEntityError, 422), (openai.APIStatusError, 418)):
+        with pytest.raises(cls) as raised:
+            OpenAICompatibleClient("m", client=_raising_openai(_status_error(cls, status))).complete([])
+        assert raised.value.status_code == status
