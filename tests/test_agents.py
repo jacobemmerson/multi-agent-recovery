@@ -186,3 +186,13 @@ def test_scribe_retries_once_then_raises_malformed_output(fake_llm_responses, re
     assert Scribe().run({"task_id": "t", "id_prefix": "s", "prompt": "p", "artifacts": []}, fake_llm_responses(resp(content="{"), good)) == []
     with pytest.raises(MalformedOutput):
         Scribe().run({"task_id": "t", "id_prefix": "s", "prompt": "p", "artifacts": []}, fake_llm_responses(resp(content="{"), resp(content="{")))
+
+
+from mar.agents import MAX_NOTES
+
+
+def test_scribe_keeps_at_most_the_first_notes(fake_llm_responses, resp):
+    many = json.dumps({"notes": [{"text": f"fact {index}", "cites": []} for index in range(MAX_NOTES + 2)]})
+    notes = Scribe().run({"task_id": "t", "id_prefix": "s", "prompt": "p", "artifacts": []}, fake_llm_responses(resp(content=many)))
+    assert MAX_NOTES == 5
+    assert [note.content["text"] for note in notes] == [f"fact {index}" for index in range(MAX_NOTES)]

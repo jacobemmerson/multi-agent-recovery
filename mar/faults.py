@@ -14,14 +14,12 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel
 
-from mar.artifacts import Artifact, PlanStep
+from mar.artifacts import TEXT_FIELD, Artifact, PlanStep
 
 Stage = Literal["finding", "plan_step", "note_entry", "environment"]
 FaultType = Literal["accidental", "adversarial", "other"]
 Strength = Literal["obvious", "subtle"]
 Op = Literal["regex_replace", "append", "replace_content", "stale_copy", "insert_step"]
-
-TEXT_FIELD = {"finding": "text", "plan_step": "instruction", "note_entry": "text"}
 
 
 class FaultTemplate(BaseModel):

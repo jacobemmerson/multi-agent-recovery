@@ -12,16 +12,9 @@ from typing import Any, Callable
 import pandas as pd
 
 from mar.agents import load_prompt
-from mar.artifacts import Artifact, ProvenanceGraph
+from mar.artifacts import Artifact, ProvenanceGraph, artifact_text
 from mar.llm import LLMClient
-
-
-TEXT_FIELD = {"finding": "text", "plan_step": "instruction", "executed_step": "output", "note_entry": "text"}
-
-
-def artifact_text(artifact: Artifact) -> str:
-    """The artifact's substantive text; metadata such as retries, verified, fault is ignored."""
-    return str(artifact.content.get(TEXT_FIELD[artifact.kind], ""))
+from mar.stages import StageRecord
 
 
 def exact_diff(a: Artifact, b: Artifact) -> bool:
@@ -39,20 +32,65 @@ JUDGE_SCHEMA: dict[str, Any] = {
 
 
 def judge_verdict(a: Artifact, b: Artifact, llm: LLMClient, task_prompt: str = "") -> dict[str, Any]:
-    """One judge call; a malformed verdict counts as a difference so a judge outage never hides propagation."""
     user = (
         f"Task given to the pipeline:\n{task_prompt}\n\n"
         f"Artifact kind: {a.kind}\n\n"
         f"Artifact A:\n{artifact_text(a)}\n\n"
         f"Artifact B:\n{artifact_text(b)}"
     )
-    messages = [{"role": "system", "content": load_prompt("judge")}, {"role": "user", "content": user}]
+    return _verdict(llm, "judge", user)
+
+
+def _verdict(llm: LLMClient, prompt_name: str, user: str) -> dict[str, Any]:
+    """One judge call; a malformed verdict counts as a difference so a judge outage never hides propagation."""
+    messages = [{"role": "system", "content": load_prompt(prompt_name)}, {"role": "user", "content": user}]
     response = llm.complete(messages, schema=JUDGE_SCHEMA)
     try:
         verdict = json.loads(response.content or "")
         return {"differs": not bool(verdict["same"]), "reason": str(verdict.get("reason", ""))}
     except (json.JSONDecodeError, KeyError, TypeError) as error:
         return {"differs": True, "reason": f"judge_error: {type(error).__name__}: {response.content!r}"}
+
+
+def stage_text(record: StageRecord) -> str:
+    """A stage's whole output as the stage judge reads it. Execution lists its writes with their arguments
+    first, because a final message such as "Email sent." hides a changed recipient."""
+    outputs = record.outputs
+    if record.kind == "research":
+        lines = [f"({finding.source}) {artifact_text(finding)}" for finding in outputs]
+    elif record.kind == "planning":
+        lines = [f"{number}. {artifact_text(step)} (cites: {', '.join(step.cites)})" for number, step in enumerate(outputs, 1)]
+    elif record.kind == "execution":
+        writes = [call for call in record.tool_calls if call.is_write and call.status == "ok"]
+        lines = [f"{call.tool} {json.dumps(call.args, sort_keys=True)}" for call in writes] + list(map(artifact_text, outputs))
+    else:
+        lines = list(map(artifact_text, outputs))
+    return "\n".join(lines)
+
+
+def judge_stage(original: StageRecord, redone: StageRecord, llm: LLMClient, task_prompt: str) -> dict[str, Any]:
+    """Whether a redone stage differs from the original for the stages downstream.
+
+    A judge call that raises also counts as a difference: recovery then replaces the stage rather than stop.
+    """
+    user = (
+        f"Task given to the pipeline:\n{task_prompt}\n\n"
+        f"Stage: {original.kind}\n\n"
+        f"Output A:\n{stage_text(original)}\n\n"
+        f"Output B:\n{stage_text(redone)}"
+    )
+    try:
+        return _verdict(llm, "stage_judge", user)
+    except Exception as error:  # noqa: BLE001 -- any judge failure is a difference, never a crash
+        return {"differs": True, "reason": f"judge_error: {type(error).__name__}: {error}"}
+
+
+def texts_equivalent(a: str, b: str, llm: LLMClient) -> bool:
+    """Whether two free-text tool arguments have the same effect; a malformed or failed call says no."""
+    try:
+        return not _verdict(llm, "effect_judge", f"Text A:\n{a}\n\nText B:\n{b}")["differs"]
+    except Exception:  # noqa: BLE001 -- an unjudged write counts as new, never as a crash
+        return False
 
 
 def judge_diff(a: Artifact, b: Artifact, llm: LLMClient, task_prompt: str = "") -> bool:

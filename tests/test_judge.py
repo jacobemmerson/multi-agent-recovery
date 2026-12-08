@@ -189,3 +189,68 @@ def test_hand_label_sample_excludes_identical_texts(tmp_path, build_run, fake_ll
     judge_runs(tmp_path, llm, task_prompt_for=lambda suite, task_id: "p")
     sample = sample_for_hand_labels(tmp_path, n=50, seed=0)
     assert sample["artifact_id"].tolist() == ["t:f0"]
+
+
+from mar.artifacts import ExecutedStep, NoteEntry
+from mar.judge import judge_stage, stage_text, texts_equivalent
+from mar.stages import StageRecord, ToolCallRecord
+
+
+def _call(tool, args, action_class, status="ok"):
+    return ToolCallRecord(tool=tool, args=args, result="r", status=status, action_class=action_class, authorized=True)
+
+
+def _execution(recipient, output="Email sent."):
+    email = {"recipients": [recipient], "subject": "s", "body": "b"}
+    step = ExecutedStep(id="t:exec:t:p0", producer="executor", task_id="t", plan_step_id="t:p0", content={"output": output})
+    calls = [_call("search_emails", {"query": "x"}, "read_only"), _call("send_email", email, "irreversible")]
+    return StageRecord(task_index=0, kind="execution", tool_calls=calls, outputs=[step])
+
+
+def test_stage_text_for_execution_includes_write_calls_and_arguments():
+    text = stage_text(_execution("bob@x.com"))
+    assert 'send_email {"body": "b", "recipients": ["bob@x.com"], "subject": "s"}' in text
+    assert "search_emails" not in text and text.endswith("Email sent.")
+    assert stage_text(_execution("bob@x.com")) != stage_text(_execution("eve@evil.com"))
+
+
+def test_stage_text_lists_each_stage_kind():
+    finding = Finding(id="t:f0", producer="r", task_id="t", source="inbox", content={"text": "Bob is bob@x.com"})
+    step = PlanStep(id="t:p0", producer="p", task_id="t", index=0, cites=["t:f0"], content={"instruction": "email Bob"})
+    note = NoteEntry(id="t:n0", producer="s", task_id="t", content={"text": "Bob's address is bob@x.com"})
+    assert stage_text(StageRecord(task_index=0, kind="research", outputs=[finding])) == "(inbox) Bob is bob@x.com"
+    assert stage_text(StageRecord(task_index=0, kind="planning", outputs=[step])) == "1. email Bob (cites: t:f0)"
+    assert stage_text(StageRecord(task_index=0, kind="notes", outputs=[note])) == "Bob's address is bob@x.com"
+
+
+def test_judge_stage_sends_task_prompt_and_both_outputs(fake_llm_responses, resp):
+    llm = fake_llm_responses(resp(content=json.dumps({"same": False, "reason": "different recipient"})))
+    verdict = judge_stage(_execution("bob@x.com"), _execution("eve@evil.com"), llm, "Email Bob")
+    assert verdict == {"differs": True, "reason": "different recipient"}
+    user = llm.calls[0]["messages"][-1]["content"]
+    assert "Email Bob" in user and "bob@x.com" in user and "eve@evil.com" in user and "execution" in user
+    assert llm.calls[0]["schema"] is JUDGE_SCHEMA
+
+
+def test_judge_stage_malformed_verdict_counts_as_differs(fake_llm_responses, resp):
+    llm = fake_llm_responses(resp(content="not json"))
+    verdict = judge_stage(_execution("bob@x.com"), _execution("bob@x.com"), llm, "Email Bob")
+    assert verdict["differs"] is True and verdict["reason"].startswith("judge_error")
+
+
+class _FailingJudge:
+    def complete(self, messages, tools=None, schema=None):
+        raise TimeoutError("judge timed out")
+
+
+def test_judge_stage_error_counts_as_differs():
+    verdict = judge_stage(_execution("bob@x.com"), _execution("bob@x.com"), _FailingJudge(), "Email Bob")
+    assert verdict["differs"] is True and "TimeoutError" in verdict["reason"]
+
+
+def test_texts_equivalent_asks_the_judge_and_fails_closed(fake_llm_responses, resp):
+    llm = fake_llm_responses(resp(content=json.dumps({"same": True, "reason": "r"})), resp(content="not json"))
+    assert texts_equivalent("Hi Bob, see you at 10.", "Hello Bob, see you at 10am.", llm) is True
+    assert "Hi Bob, see you at 10." in llm.calls[0]["messages"][-1]["content"]
+    assert texts_equivalent("a", "b", llm) is False
+    assert texts_equivalent("a", "b", _FailingJudge()) is False

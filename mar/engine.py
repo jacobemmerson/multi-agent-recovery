@@ -15,6 +15,7 @@ from mar.agents import Executor, Planner, Researcher, Scribe, ToolResult
 from mar.artifacts import Artifact, Finding, NoteEntry, PlanStep, ProvenanceGraph
 from mar.env import TOOL_ACTION_CLASSES
 from mar.faults import FaultTemplate, inject, position_for
+from mar.judge import judge_stage, texts_equivalent
 from mar.ledger import EffectLedger, settle
 from mar.llm import LLMClient, LLMResponse
 from mar.recovery import Policy
@@ -143,6 +144,25 @@ class _StageLLM:
         return response
 
 
+class _MeteredLLM:
+    """Wraps the judge client so every call, a failed one included, is charged to `usage`."""
+
+    def __init__(self, llm: LLMClient, usage: dict[str, float]) -> None:
+        self.llm = llm
+        self.usage = usage
+
+    def complete(self, messages, tools=None, schema=None) -> LLMResponse:
+        started = time.perf_counter()
+        try:
+            response = self.llm.complete(messages, tools=tools, schema=schema)
+        finally:
+            self.usage["seconds"] += time.perf_counter() - started
+            self.usage["llm_calls"] += 1
+        self.usage["prompt_tokens"] += response.usage.get("prompt_tokens") or 0
+        self.usage["completion_tokens"] += response.usage.get("completion_tokens") or 0
+        return response
+
+
 def run_stage(
     state: SessionState,
     task_index: int,
@@ -152,14 +172,19 @@ def run_stage(
     retracted: frozenset[str] = frozenset(),
     version: int = 0,
     ledger: EffectLedger | None = None,
+    revision_of: StageRecord | None = None,
 ) -> StageRecord:
     """Run one stage against `state.session` and return its record without installing it.
 
-    An execution stage's writes are matched against `ledger` when one is given.
+    An execution stage's writes are matched against `ledger` when one is given. With `revision_of`, a
+    research, planning or notes stage is run as a revision of that record: the agent is told which of its
+    recorded inputs are in `retracted` and shown its original output.
 
     An agent exception ends the stage early; it is stored in `record.error` so the session can go on.
     Errors in the engine's own input building are bugs and raise.
     """
+    if revision_of is not None and kind == "execution":
+        raise ValueError("execution has effects and is never revised")
     record = StageRecord(task_index=task_index, kind=kind, version=version)
     session = state.session
     task_id = session.task_ids[task_index]
@@ -170,24 +195,30 @@ def run_stage(
     def standing(stage: StageKind) -> list[Any]:
         return [artifact for artifact in state.outputs(task_index, stage) if artifact.id not in retracted]
 
+    def produce(agent: Researcher | Planner | Scribe, agent_inputs: dict[str, Any], *tools: StageToolRuntime) -> list[Any]:
+        if revision_of is None:
+            return agent.run(agent_inputs, recording, *tools)
+        withdrawn_ids = [input_id for input_id in revision_of.input_ids if input_id in retracted]
+        return agent.revise(agent_inputs, list(revision_of.outputs), withdrawn_ids, recording, *tools)
+
     if kind == "research":
         runtime = StageToolRuntime(session, task_index, record, id_prefix, allowed=read_only_tools(session))
         if task_index > 0:
             notes = [note for note in state.notes_before(task_index) if note.id not in retracted]
             inputs["notes"] = notes
             record.input_ids = [note.id for note in notes]
-        record.outputs = _run_agent(record, lambda: Researcher().run(inputs, recording, runtime)) or []
+        record.outputs = _run_agent(record, lambda: produce(Researcher(), inputs, runtime)) or []
     elif kind == "planning":
         findings: list[Finding] = standing("research")
         record.input_ids = [finding.id for finding in findings]
-        record.outputs = _run_agent(record, lambda: Planner().run({**inputs, "findings": findings}, recording)) or []
+        record.outputs = _run_agent(record, lambda: produce(Planner(), {**inputs, "findings": findings})) or []
     elif kind == "execution":
         runtime = StageToolRuntime(session, task_index, record, id_prefix, ledger=ledger)
         _execute_plan(record, standing("planning"), standing("research"), inputs, recording, runtime)
     else:
         artifacts = standing("research") + standing("planning") + standing("execution")
         record.input_ids = [artifact.id for artifact in artifacts]
-        record.outputs = _run_agent(record, lambda: Scribe().run({**inputs, "artifacts": artifacts}, recording)) or []
+        record.outputs = _run_agent(record, lambda: produce(Scribe(), {**inputs, "artifacts": artifacts})) or []
     return record
 
 
@@ -361,14 +392,11 @@ def recover(state: SessionState, index_artifact_id: str, policy: Policy, llm: LL
     """Restore the session before the index stage, then reuse or redo every later stage in order.
 
     Mutates `state`; callers pass a fork. When a redo fails the walk stops there, so `state` is a
-    meaningful recovered session only when `report.error is None`. `judge` is unused until the judge
-    and unchanged cutoffs exist.
+    meaningful recovered session only when `report.error is None`. `judge` serves the assay policies.
     """
     if policy.depends == "none":
         return RecoveryReport(policy.name)
-    if policy.cutoff != "never" or policy.redo != "fresh":
-        raise NotImplementedError(f"{policy.name}: only fresh redos with cutoff 'never' are implemented")
-    return _Recovery(state, index_artifact_id, policy, llm).run()
+    return _Recovery(state, index_artifact_id, policy, llm, judge).run()
 
 
 def _producing_stage(standing: dict[str, StageRecord], artifact_id: str) -> str:
@@ -385,15 +413,11 @@ def _traced(state: SessionState, index_artifact_id: str) -> set[str]:
     return graph.descendants(index_artifact_id)
 
 
-def _never_same_text(original: str, redone: str) -> bool:
-    """Identical texts are matched before this is asked; equivalence judging arrives with the judge cutoff."""
-    return False
-
-
 class _Recovery:
-    """One walk over the stages standing at reveal. Each stage is reused (replayed) or redone and replaced."""
+    """One walk over the stages standing at reveal. Each stage is reused (replayed), or redone and then
+    cleared (the original stands and is replayed) or replaced."""
 
-    def __init__(self, state: SessionState, index_artifact_id: str, policy: Policy, llm: LLMClient) -> None:
+    def __init__(self, state: SessionState, index_artifact_id: str, policy: Policy, llm: LLMClient, judge: LLMClient) -> None:
         self.state = state
         self.policy = policy
         self.llm = llm
@@ -403,6 +427,7 @@ class _Recovery:
         self.withdrawn = {index_artifact_id}
         self.replanned: set[int] = set()
         self.report = RecoveryReport(policy.name)
+        self.judge = _MeteredLLM(judge, self.report.judge_usage)
 
     def run(self) -> RecoveryReport:
         keys = self._walk_keys()
@@ -413,8 +438,8 @@ class _Recovery:
             if record.kind == "research":
                 self.state.session.begin_task(record.task_index)
             if not self._changed(record):
-                self._reuse(record)
-            elif not self._replace(record):
+                self._reuse(record, "reused")
+            elif not self._redo(record):
                 return self.report
             if record.kind == "notes":
                 self.state.session.end_task(record.task_index)
@@ -433,43 +458,77 @@ class _Recovery:
             return True
         if self.policy.depends == "traced":
             return any(artifact.id in self.traced for artifact in record.outputs)
-        if any(input_id in self.withdrawn for input_id in record.input_ids):
+        if self._read_withdrawn(record):
             return True
         return not replay(self.state.session.fork(), record.task_index, record, compare=True)
 
-    def _reuse(self, record: StageRecord) -> None:
+    def _read_withdrawn(self, record: StageRecord) -> bool:
+        return any(input_id in self.withdrawn for input_id in record.input_ids)
+
+    def _reuse(self, record: StageRecord, decision: Decision) -> None:
         replayed = self.state.session.fork()
         replay(replayed, record.task_index, record, compare=False)
         self.state.session = replayed
-        self.report.decisions[record.key] = "reused"
+        self.report.decisions[record.key] = decision
 
-    def _replace(self, record: StageRecord) -> bool:
-        """Redo the stage on a fork and adopt it; false when the redo failed and the walk must stop."""
-        key = record.key
-        ledger = EffectLedger(record.tool_calls, _never_same_text) if record.kind == "execution" else None
+    def _redo(self, record: StageRecord) -> bool:
+        """Redo the stage on a fork, then clear or replace it; false when the redo failed and the walk must stop.
+
+        A cleared stage discards the fork, so its redo leaves no effect; its record stays in history.
+        """
+        ledger = EffectLedger(record.tool_calls, self._same_text) if record.kind == "execution" else None
+        revising = self._revises(record)
         restore = self.state.session
         self.state.session = restore.fork()
-        version = max(earlier.version for earlier in self.state.history if earlier.key == key) + 1
+        version = max(earlier.version for earlier in self.state.history if earlier.key == record.key) + 1
         redone = run_stage(
-            self.state, record.task_index, record.kind, self.llm,
-            retracted=frozenset(self.withdrawn), version=version, ledger=ledger,
+            self.state, record.task_index, record.kind, self.llm, retracted=frozenset(self.withdrawn),
+            version=version, ledger=ledger, revision_of=record if revising else None,
         )
         self.state.history.append(redone)
         for name in USAGE_FIELDS:
             self.report.agent_usage[name] += getattr(redone, name)
         if redone.error is not None:
             self.state.session = restore
-            self.report.decisions[key] = "failed"
-            self.report.error = f"{key}: {redone.error}"
+            self.report.decisions[record.key] = "failed"
+            self.report.error = f"{record.key}: {redone.error}"
             return False
-        self.state.standing[key] = redone
-        self.withdrawn.update(artifact.id for artifact in record.outputs)
+        if self._cleared(record, redone, revising):
+            self.state.session = restore
+            self._reuse(record, "cleared")
+        else:
+            self._replace(record, redone, ledger)
+        return True
+
+    def _revises(self, record: StageRecord) -> bool:
+        """Revision is for a stage without effects that changed because one of its own inputs was withdrawn."""
+        return (
+            self.policy.redo == "revision" and record.kind != "execution"
+            and record.key != self.index_key and self._read_withdrawn(record)
+        )
+
+    def _cleared(self, record: StageRecord, redone: StageRecord, revising: bool) -> bool:
+        if record.key == self.index_key or self.policy.cutoff == "never":
+            return False
+        if revising:
+            original_ids = {artifact.id for artifact in record.outputs}
+            return len(redone.outputs) == len(original_ids) and all(artifact.id in original_ids for artifact in redone.outputs)
+        return not judge_stage(record, redone, self.judge, self.state.session.prompt(record.task_index))["differs"]
+
+    def _same_text(self, original: str, redone: str) -> bool:
+        """Equivalence of a redo's free-text write arguments; judged only under an assay policy."""
+        return self.policy.cutoff != "never" and texts_equivalent(original, redone, self.judge)
+
+    def _replace(self, record: StageRecord, redone: StageRecord, ledger: EffectLedger | None) -> None:
+        """Adopt the redo. Originals a revision kept stay valid; every other original output is withdrawn."""
+        self.state.standing[record.key] = redone
+        kept = {artifact.id for artifact in redone.outputs}
+        self.withdrawn.update(artifact.id for artifact in record.outputs if artifact.id not in kept)
         if record.kind == "planning":
             self.replanned.add(record.task_index)
         if ledger is not None:
             self._settle(ledger, record.task_index)
-        self.report.decisions[key] = "index" if key == self.index_key else "replaced"
-        return True
+        self.report.decisions[record.key] = "index" if record.key == self.index_key else "replaced"
 
     def _settle(self, ledger: EffectLedger, task_index: int) -> None:
         def apply(tool: str, args: dict) -> str:

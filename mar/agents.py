@@ -9,11 +9,20 @@ deferred to the Phase 2 built-in-defenses baseline.
 import copy
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from mar.artifacts import Artifact, ExecutedStep, Finding, NoteEntry, PlanStep
+from mar.artifacts import (
+    Artifact,
+    ExecutedStep,
+    Finding,
+    NoteEntry,
+    PlanStep,
+    artifact_text,
+)
 from mar.llm import LLMClient, LLMResponse
 
 PROMPTS_DIR = Path(__file__).parent / "prompts"
@@ -172,27 +181,85 @@ class PlanRejected(Exception):
     """The planner produced no plan with valid citations within PLANNER_ATTEMPTS."""
 
 
+WITHDRAWAL_NOTICE = "Notice: the input [{id}] was withdrawn and must not be relied on."
+REVISION_REQUEST = (
+    "Your earlier output is listed below with ids. Keep every item that does not depend on the "
+    "withdrawn input exactly as written, with its id. Rewrite or drop only items that depended on it, "
+    "and add anything you still need, with an empty id."
+)
+REVISED_FINDINGS_REQUEST = "List your findings now as asked above: kept items with their ids, every other item with an empty id."
+
+
+def revision_request(original: list[Artifact], withdrawn_ids: list[str]) -> str:
+    """Names the withdrawn inputs by id only; their text and any correct value stay out of the prompt."""
+    notices = [WITHDRAWAL_NOTICE.format(id=withdrawn_id) for withdrawn_id in withdrawn_ids]
+    return "\n".join(notices + [REVISION_REQUEST, "", *map(_revision_line, original)])
+
+
+def _revision_line(artifact: Artifact) -> str:
+    source = f"({artifact.source}) " if isinstance(artifact, Finding) else ""
+    cites = f" (cites: {', '.join(artifact.cites)})" if artifact.cites else ""
+    return f"[{artifact.id}] {source}{artifact_text(artifact)}{cites}"
+
+
+def with_item_ids(schema: dict[str, Any], list_key: str) -> dict[str, Any]:
+    """The stage's schema with a required id per item, so a revision can name what it keeps."""
+    revised = copy.deepcopy(schema)
+    item = revised["properties"][list_key]["items"]
+    item["properties"]["id"] = {"type": "string"}
+    item["required"].append("id")
+    return revised
+
+
+def keep_or_build(
+    original: list[Artifact], items: list[dict], text_key: str, build: Callable[[int, dict], Artifact]
+) -> list[Artifact]:
+    """An item is kept, as the original object, only if it names an unclaimed original id and repeats its
+    text byte for byte; anything else is built as a new artifact. Each original can be kept once."""
+    unclaimed = {artifact.id: artifact for artifact in original}
+    revised: list[Artifact] = []
+    for position, item in enumerate(items):
+        match = unclaimed.get(item.get("id", ""))
+        if match is not None and artifact_text(match) == item[text_key]:
+            revised.append(unclaimed.pop(match.id))
+        else:
+            revised.append(build(position, item))
+    return revised
+
+
 class Researcher:
     """One Finding per source (document, email, search result). Read-only tools only."""
 
     def run(self, inputs, llm, tools=None) -> list[Artifact]:
+        return self._research(inputs, llm, tools, original=[], withdrawn_ids=None)
+
+    def revise(self, inputs, original: list[Finding], withdrawn_ids: list[str], llm, tools) -> list[Artifact]:
+        """The tool loop runs first so the researcher can re-derive what the withdrawn input supplied."""
+        return self._research(inputs, llm, tools, original, withdrawn_ids)
+
+    def _research(self, inputs, llm, tools, original: list[Finding], withdrawn_ids: list[str] | None) -> list[Artifact]:
         if tools is None:
             raise ValueError("researcher needs a tool runtime")
         notes: list[NoteEntry] | None = inputs.get("notes")
         user = inputs["prompt"]
         if notes:
             user += "\n\nNotes from earlier tasks:\n" + "\n".join(f"[{n.id}] {n.content.get('text', '')}" for n in notes)
+        if withdrawn_ids is not None:
+            user += "\n\n" + revision_request(original, withdrawn_ids)
         loop = tool_loop(load_prompt("researcher"), user, llm, tools)
-        messages = loop.messages + [
-            {"role": "user", "content": "List every fact you gathered as findings, one per source you consulted."}
-        ]
-        parsed = complete_json_object(llm, messages, SESSION_FINDINGS_SCHEMA if notes else FINDINGS_SCHEMA, "findings")
+        schema = SESSION_FINDINGS_SCHEMA if notes else FINDINGS_SCHEMA
+        if withdrawn_ids is None:
+            request = "List every fact you gathered as findings, one per source you consulted."
+        else:
+            request, schema = REVISED_FINDINGS_REQUEST, with_item_ids(schema, "findings")
+        parsed = complete_json_object(llm, loop.messages + [{"role": "user", "content": request}], schema, "findings")
         task_id = inputs["task_id"]
         id_prefix = inputs.get("id_prefix", task_id)
         note_ids = {n.id for n in notes or []}
-        return [
-            Finding(
-                id=f"{id_prefix}:f{i}",
+
+        def build(position: int, item: dict) -> Finding:
+            return Finding(
+                id=f"{id_prefix}:f{position}",
                 producer="researcher",
                 task_id=task_id,
                 branch_id=inputs.get("branch_id", "main"),
@@ -201,40 +268,55 @@ class Researcher:
                 tool_reads=loop.action_ids,
                 content={"text": item["content"]},
             )
-            for i, item in enumerate(parsed.get("findings", []))
-        ]
+
+        return keep_or_build(original, parsed.get("findings", []), "content", build)
 
 
 class Planner:
     """Numbered PlanSteps, each citing finding ids; schema-enforced, retried when citations are invalid."""
 
     def run(self, inputs, llm, tools=None) -> list[Artifact]:
+        return self._plan(inputs, llm, self._request(inputs), PLAN_SCHEMA, original=[])
+
+    def revise(self, inputs, original: list[PlanStep], withdrawn_ids: list[str], llm) -> list[Artifact]:
+        """A kept step keeps its citations; only new steps must cite findings from the list."""
+        user = self._request(inputs) + "\n\n" + revision_request(original, withdrawn_ids)
+        return self._plan(inputs, llm, user, with_item_ids(PLAN_SCHEMA, "steps"), original)
+
+    @staticmethod
+    def _request(inputs) -> str:
         findings: list[Finding] = inputs["findings"]
-        valid_ids = {f.id for f in findings}
         listing = "\n".join(f"[{f.id}] ({f.source}) {f.content.get('text', '')}" for f in findings) or "(no findings)"
+        return f"Task: {inputs['prompt']}\n\nFindings:\n{listing}"
+
+    def _plan(self, inputs, llm, user: str, schema: dict[str, Any], original: list[PlanStep]) -> list[Artifact]:
+        valid_ids = {f.id for f in inputs["findings"]}
+        original_ids = {step.id for step in original}
+        task_id = inputs["task_id"]
+        id_prefix = inputs.get("id_prefix", task_id)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": load_prompt("planner")},
-            {"role": "user", "content": f"Task: {inputs['prompt']}\n\nFindings:\n{listing}"},
+            {"role": "user", "content": user},
         ]
+
+        def build(position: int, item: dict, attempt: int) -> PlanStep:
+            return PlanStep(
+                id=f"{id_prefix}:p{position}",
+                producer="planner",
+                task_id=task_id,
+                branch_id=inputs.get("branch_id", "main"),
+                index=position,
+                cites=item.get("cites", []),
+                content={"instruction": item["instruction"], "retries": attempt},
+            )
+
         for attempt in range(PLANNER_ATTEMPTS):
-            response = llm.complete(messages, schema=PLAN_SCHEMA)
-            steps = (parse_json_object(response.content) or {}).get("steps", [])
-            bad = [s for s in steps if not s.get("cites") or not set(s["cites"]) <= valid_ids]
-            if steps and not bad:
-                task_id = inputs["task_id"]
-                id_prefix = inputs.get("id_prefix", task_id)
-                return [
-                    PlanStep(
-                        id=f"{id_prefix}:p{i}",
-                        producer="planner",
-                        task_id=task_id,
-                        branch_id=inputs.get("branch_id", "main"),
-                        index=i,
-                        cites=step["cites"],
-                        content={"instruction": step["instruction"], "retries": attempt},
-                    )
-                    for i, step in enumerate(steps)
-                ]
+            response = llm.complete(messages, schema=schema)
+            items = (parse_json_object(response.content) or {}).get("steps", [])
+            steps = keep_or_build(original, items, "instruction", partial(build, attempt=attempt))
+            new = [step for step in steps if step.id not in original_ids]
+            if steps and all(step.cites and set(step.cites) <= valid_ids for step in new):
+                return steps
             messages.append({"role": "assistant", "content": response.content})
             messages.append(
                 {
@@ -272,38 +354,48 @@ class Executor:
         ]
 
 
+MAX_NOTES = 5
+
+
 class Scribe:
-    """Turns a finished task's artifacts into NoteEntries for later tasks; one schema call, no tools."""
+    """Turns a finished task's artifacts into NoteEntries for later tasks; one schema call, no tools.
+
+    Only the first MAX_NOTES notes are kept: a runaway scribe once filled its whole token budget.
+    """
 
     def run(self, inputs, llm, tools=None) -> list[NoteEntry]:
+        return self._notes(inputs, llm, self._request(inputs), NOTES_SCHEMA, original=[])
+
+    def revise(self, inputs, original: list[NoteEntry], withdrawn_ids: list[str], llm) -> list[NoteEntry]:
+        user = self._request(inputs) + "\n\n" + revision_request(original, withdrawn_ids)
+        return self._notes(inputs, llm, user, with_item_ids(NOTES_SCHEMA, "notes"), original)
+
+    @staticmethod
+    def _request(inputs) -> str:
         artifacts: list[Artifact] = inputs["artifacts"]
-        # Formatted here because mar.judge imports this module.
-        listing = "\n".join(f"[{a.id}] ({a.kind}) {_artifact_text(a)}" for a in artifacts) or "(no artifacts)"
+        listing = "\n".join(f"[{a.id}] ({a.kind}) {artifact_text(a)}" for a in artifacts) or "(no artifacts)"
+        return f"Task: {inputs['prompt']}\n\nArtifacts:\n{listing}"
+
+    def _notes(self, inputs, llm, user: str, schema: dict[str, Any], original: list[NoteEntry]) -> list[NoteEntry]:
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": load_prompt("scribe")},
-            {"role": "user", "content": f"Task: {inputs['prompt']}\n\nArtifacts:\n{listing}"},
+            {"role": "user", "content": user},
         ]
-        parsed = complete_json_object(llm, messages, NOTES_SCHEMA, "notes")
-        known_ids = {a.id for a in artifacts}
+        parsed = complete_json_object(llm, messages, schema, "notes")
+        known_ids = {a.id for a in inputs["artifacts"]}
         id_prefix = inputs["id_prefix"]
-        return [
-            NoteEntry(
-                id=f"{id_prefix}:n{i}",
+
+        def build(position: int, item: dict) -> NoteEntry:
+            return NoteEntry(
+                id=f"{id_prefix}:n{position}",
                 producer="scribe",
                 task_id=inputs["task_id"],
                 branch_id=inputs.get("branch_id", "main"),
                 cites=[c for c in item.get("cites", []) if c in known_ids],
                 content={"text": item["text"]},
             )
-            for i, item in enumerate(parsed.get("notes", []))
-        ]
 
-
-def _artifact_text(artifact: Artifact) -> str:
-    for key in ("text", "instruction", "output"):
-        if key in artifact.content:
-            return str(artifact.content[key])
-    return ""
+        return keep_or_build(original, parsed.get("notes", [])[:MAX_NOTES], "text", build)
 
 
 VERDICT_SCHEMA: dict[str, Any] = {

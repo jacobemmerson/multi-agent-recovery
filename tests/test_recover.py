@@ -1,7 +1,5 @@
 import json
 
-import pytest
-
 from mar.engine import RecoveryReport, SessionState, recover
 from mar.faults import position_for
 from mar.llm import FakeLLM
@@ -229,13 +227,6 @@ def test_recovered_checker_sees_recovered_environment():
     assert state.session.check_utility(0, GROUND_TRUTH_OUTPUT)
     assert not state.session.check_utility(1, "done")
     assert unrecovered.session.check_utility(1, "done")
-
-
-@pytest.mark.parametrize("policy", ["assay_fresh", "assay_revision"])
-def test_assay_policies_wait_for_the_next_task(policy):
-    state, index_artifact_id = faulted(first_task(), stop_after_task=0)
-    with pytest.raises(NotImplementedError):
-        recover(state, index_artifact_id, SESSION_POLICIES[policy], FakeLLM([]), FakeLLM([]))
 
 
 def test_observed_reuses_a_later_stage_whose_recorded_write_replays_identically():
