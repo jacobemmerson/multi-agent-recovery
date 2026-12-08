@@ -125,7 +125,7 @@ def _call_tool(session: Session, task_index: int, name: str, args: dict[str, Any
     return "ok", _stringify(result)
 
 
-class _MeteredLLM:
+class MeteredLLM:
     """Wraps a client so every call, a failed one included, is charged through `charge(field, amount)`."""
 
     def __init__(self, llm: LLMClient, charge: Callable[[str, float], None]) -> None:
@@ -144,7 +144,7 @@ class _MeteredLLM:
         return response
 
 
-class _StageLLM(_MeteredLLM):
+class _StageLLM(MeteredLLM):
     """Wraps the client so every call lands in the stage record. Prompts are untouched."""
 
     def __init__(self, llm: LLMClient, record: StageRecord) -> None:
@@ -369,7 +369,7 @@ USAGE_FIELDS = ("llm_calls", "prompt_tokens", "completion_tokens", "seconds")
 EFFECT_FIELDS = ("kept", "new", "reversed", "compensated", "stranded")
 
 
-def _zero_usage() -> dict[str, float]:
+def zero_usage() -> dict[str, float]:
     return dict.fromkeys(USAGE_FIELDS, 0)
 
 
@@ -377,8 +377,8 @@ def _zero_usage() -> dict[str, float]:
 class RecoveryReport:
     policy: str
     decisions: dict[str, Decision] = field(default_factory=dict)
-    agent_usage: dict[str, float] = field(default_factory=_zero_usage)
-    judge_usage: dict[str, float] = field(default_factory=_zero_usage)
+    agent_usage: dict[str, float] = field(default_factory=zero_usage)
+    judge_usage: dict[str, float] = field(default_factory=zero_usage)
     effects: dict[str, int] = field(default_factory=lambda: dict.fromkeys(EFFECT_FIELDS, 0))
     error: str | None = None
 
@@ -437,7 +437,7 @@ class _Recovery:
         self.replanned: set[int] = set()
         self.report = RecoveryReport(policy.name)
         usage = self.report.judge_usage
-        self.judge = _MeteredLLM(judge, lambda name, amount: usage.update({name: usage[name] + amount}))
+        self.judge = MeteredLLM(judge, lambda name, amount: usage.update({name: usage[name] + amount}))
 
     def run(self) -> RecoveryReport:
         keys = self._walk_keys()

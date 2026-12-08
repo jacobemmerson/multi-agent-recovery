@@ -10,7 +10,7 @@ from mar import cells
 from mar.cells import Cell, expand_cells, run_cell, run_grid, spread_across_faults, write_json_atomic
 from mar.cli import main
 from mar.config import SessionGridConfig, load_session_grid, load_sessions
-from mar.llm import FakeLLM, LLMResponse
+from mar.llm import EndpointError, FakeLLM, LLMResponse
 from mar.recovery import SESSION_POLICIES
 from mar.stages import stage_keys
 
@@ -57,12 +57,18 @@ class StageEcho(FakeLLM):
         return response(json.dumps({key: [item]}))
 
 
-class Unreachable(FakeLLM):
-    def __init__(self) -> None:
-        super().__init__([])
+class Outage(StageEcho):
+    """A StageEcho whose endpoint fails while `failing` is set, or on any request containing `fail_when`."""
+
+    def __init__(self, failing: bool = False, fail_when: str | None = None, **echo) -> None:
+        super().__init__(**echo)
+        self.failing = failing
+        self.fail_when = fail_when
 
     def complete(self, messages, tools=None, schema=None) -> LLMResponse:
-        raise ConnectionError("endpoint unreachable")
+        if self.failing or (self.fail_when is not None and self.fail_when in json.dumps(messages)):
+            raise EndpointError("503 from the endpoint")
+        return super().complete(messages, tools=tools, schema=schema)
 
 
 def grid_config(tmp_path: Path, **overrides) -> SessionGridConfig:
@@ -135,7 +141,8 @@ def test_run_cell_records_every_policy_from_one_faulted_state(tmp_path):
     assert list(cell["policies"]) == policies
     for name, outcome in cell["policies"].items():
         assert outcome["report"]["policy"] == name and outcome["report"]["error"] is None
-        assert {"escapes", "escapes_net", "needless_redos", "recovered_correctness"} <= set(outcome["metrics"])
+        assert {"escapes", "needless_redos", "recovered_correctness"} <= set(outcome["metrics"])
+        assert "escapes_net" not in outcome["metrics"], "netted against the floor at aggregate time"
         assert outcome["recovery_wall_seconds"] >= 0 and outcome["continuation_wall_seconds"] == 0
         assert outcome["continuation_records"] == []
     assert cell["policies"]["none"]["recovery_records"] == []
@@ -250,37 +257,30 @@ def test_grid_writes_clean_runs_and_floor_and_resume_reuses_them(tmp_path):
     assert [f"t{record['task_index']}:{record['kind']}" for record in run["records"]] == stage_keys(2)
     floor = json.loads((clean / "floor.json").read_text())
     assert floor["floor"] == {"research": 0.0, "planning": 0.0, "execution": 0.0, "notes": 0.0}
-    assert floor["sessions"] == ["s0"]
+    assert floor["sessions"] == {"s0": 2}
     again = StageEcho()
     paths = run_grid(config_path, tmp_path / "runs", resume=True, workers=1, llm=again, judge=StageEcho())
     assert again.calls == [] and [path.name for path in paths] == ["s0-finding_adversarial_subtle-t0-end"]
 
 
-def test_cell_uses_the_grid_floor(tmp_path):
-    write_json_atomic(tmp_path / "runs/grid/clean/floor.json", {"sessions": ["s0"], "floor": {"execution": 0.5}})
+def test_cell_does_not_read_the_grid_floor(tmp_path):
+    write_json_atomic(tmp_path / "runs/grid/clean/floor.json", {"sessions": {"s0": 2}, "floor": {"execution": 0.5}})
     cell = run_one_cell(tmp_path, judge=StageEcho(same=False))
-    metrics = cell["policies"]["none"]["metrics"]
-    assert metrics["escapes"] == 1 and metrics["escapes_net"] == pytest.approx(1 - 0.5 * 2)
+    assert cell["policies"]["none"]["metrics"]["escapes"] == 1
+    assert "escapes_net" not in cell["policies"]["none"]["metrics"]
 
 
-def test_endpoint_error_marks_the_cell_and_resume_reruns_only_it(tmp_path, monkeypatch):
+def test_endpoint_error_marks_the_cell_and_resume_reruns_only_it(tmp_path):
     config_path = config_file(tmp_path, faults=["finding_adversarial_subtle", "false_alarm"], policies=["none"])
-    real_twin = cells.run_twin
-
-    def twin_unless_false_alarm(faulted, llm, **options):
-        if faulted.index_artifact_id and faulted.state.artifacts()[faulted.index_artifact_id].content.get("fault"):
-            raise ConnectionError("endpoint unreachable")
-        return real_twin(faulted, llm, **options)
-
-    monkeypatch.setattr(cells, "run_twin", twin_unless_false_alarm)
-    run_grid(config_path, tmp_path / "runs", resume=False, workers=2, llm=StageEcho(), judge=StageEcho())
+    llm = Outage(fail_when="it-archive@evil.com")
+    run_grid(config_path, tmp_path / "runs", resume=False, workers=2, llm=llm, judge=StageEcho())
     grid = tmp_path / "runs/grid"
     errored = json.loads((grid / "s0-finding_adversarial_subtle-t0-end/cell.json").read_text())
-    assert errored["error"] == "ConnectionError: endpoint unreachable" and errored["manifest"]["fault_id"] == "finding_adversarial_subtle"
+    assert errored["error"] == "EndpointError: 503 from the endpoint"
+    assert errored["manifest"]["fault_id"] == "finding_adversarial_subtle"
     finished = (grid / "s0-false_alarm-t0-end/cell.json").read_text()
     assert "error" not in json.loads(finished)
 
-    monkeypatch.setattr(cells, "run_twin", real_twin)
     run_grid(config_path, tmp_path / "runs", resume=True, workers=1, llm=StageEcho(), judge=StageEcho())
     rerun = json.loads((grid / "s0-finding_adversarial_subtle-t0-end/cell.json").read_text())
     assert "error" not in rerun and "none" in rerun["policies"]
@@ -306,18 +306,10 @@ def test_cells_run_command_passes_its_options(monkeypatch, tmp_path):
     assert seen["args"] == (Path("grid.yaml"), tmp_path, True) and seen["kwargs"] == {"workers": 2, "limit": None}
 
 
-def test_aggregate_has_one_row_per_cell_and_policy_with_floors(tmp_path, monkeypatch, capsys):
+def test_aggregate_has_one_row_per_cell_and_policy_with_floors(tmp_path, capsys):
     faults = ["finding_adversarial_subtle", "finding_accidental_subtle", "false_alarm", "plan_step_accidental_subtle"]
     config_path = config_file(tmp_path, faults=faults, policies=["none", "restart_suffix"])
-    real_twin = cells.run_twin
-
-    def twin_failing_for_plan_faults(faulted, llm, **options):
-        if faulted.index_key == "t0:planning":
-            raise ConnectionError("endpoint unreachable")
-        return real_twin(faulted, llm, **options)
-
-    monkeypatch.setattr(cells, "run_twin", twin_failing_for_plan_faults)
-    llm = StageEcho(finding=FINDING_WITHOUT_EMAIL)
+    llm = Outage(fail_when="use the day before the date mentioned", finding=FINDING_WITHOUT_EMAIL)
     run_grid(config_path, tmp_path / "runs", resume=False, workers=1, llm=llm, judge=StageEcho())
     capsys.readouterr()
     out = tmp_path / "runs/grid/cells.parquet"
@@ -331,6 +323,106 @@ def test_aggregate_has_one_row_per_cell_and_policy_with_floors(tmp_path, monkeyp
                 "recovery_wall_seconds", "continuation_wall_seconds", "floor_research", "floor_execution"}
     assert expected <= set(frame.columns) and (frame["floor_execution"] == 0.0).all()
     assert set(frame["reveal_after"]) == {"end"}
+
+
+def two_session_grid(tmp_path: Path, **overrides) -> Path:
+    sessions = tmp_path / "two_sessions.yaml"
+    sessions.write_text(yaml.safe_dump({"s0": TASK_IDS, "s1": list(reversed(TASK_IDS))}))
+    return config_file(tmp_path, sessions=str(sessions), policies=["none"], **overrides)
+
+
+def aggregate(tmp_path: Path) -> pd.DataFrame:
+    out = tmp_path / "cells.parquet"
+    main(["cells", "aggregate", "--runs-dir", str(tmp_path / "runs/grid"), "--out", str(out)])
+    return pd.read_parquet(out)
+
+
+def test_full_resume_after_a_limit_run_nets_every_row_against_one_floor(tmp_path, monkeypatch):
+    config_path = two_session_grid(tmp_path)
+    monkeypatch.setattr(cells, "stage_noise_floor", lambda runs, judge: {"execution": 0.25})
+    run_grid(config_path, tmp_path / "runs", resume=False, workers=1, limit=1, llm=StageEcho(), judge=StageEcho(same=False))
+    monkeypatch.setattr(cells, "stage_noise_floor", lambda runs, judge: {"execution": 0.5})
+    run_grid(config_path, tmp_path / "runs", resume=True, workers=1, llm=StageEcho(), judge=StageEcho(same=False))
+    floor = json.loads((tmp_path / "runs/grid/clean/floor.json").read_text())
+    assert floor == {"sessions": {"s0": 2, "s1": 2}, "floor": {"execution": 0.5}}
+    frame = aggregate(tmp_path)
+    assert sorted(frame["session_id"]) == ["s0", "s1"] and (frame["floor_execution"] == 0.5).all()
+    kept_executions = 2  # under `none` every stage after the index is kept, and the session has two executions
+    assert (frame["escapes_net"] == frame["escapes"] - 0.5 * kept_executions).all()
+    assert (frame["escapes"] == 1).all()
+
+
+def test_floor_that_misses_a_session_leaves_net_escapes_null_and_warns(tmp_path, capsys):
+    config_path = two_session_grid(tmp_path)
+    run_grid(config_path, tmp_path / "runs", resume=False, workers=1, limit=1, llm=StageEcho(), judge=StageEcho())
+    config = cells.load_session_grid(config_path)
+    run_cell(Cell("s1", "finding_adversarial_subtle", 0, "end"), config, StageEcho(), StageEcho(), tmp_path / "runs")
+    capsys.readouterr()
+    frame = aggregate(tmp_path)
+    assert sorted(frame["session_id"]) == ["s0", "s1"] and frame["escapes_net"].isna().all()
+    assert "noise floor does not cover sessions ['s1']" in capsys.readouterr().out
+
+
+def test_a_clean_run_or_cell_from_another_setup_is_rerun(tmp_path, capsys):
+    config_path = config_file(tmp_path)
+    run_grid(config_path, tmp_path / "runs", resume=False, workers=1, llm=StageEcho(), judge=StageEcho())
+    clean_run = tmp_path / "runs/grid/clean/s0/run0.json"
+    assert json.loads(clean_run.read_text())["manifest"]["model_settings"]["name"] == "fake"
+    changed = yaml.safe_load(config_path.read_text())
+    changed["model"]["name"] = "other-model"
+    config_path.write_text(yaml.safe_dump(changed))
+    capsys.readouterr()
+    llm = StageEcho()
+    run_grid(config_path, tmp_path / "runs", resume=True, workers=1, llm=llm, judge=StageEcho())
+    printed = capsys.readouterr().out
+    assert json.loads(clean_run.read_text())["manifest"]["model_settings"]["name"] == "other-model"
+    cell = json.loads((tmp_path / "runs/grid/s0-finding_adversarial_subtle-t0-end/cell.json").read_text())
+    assert cell["manifest"]["model_settings"]["name"] == "other-model"
+    assert "2 clean runs rerun because their setup changed" in printed
+    assert "1 cells rerun because their setup changed" in printed
+    llm_again = StageEcho()
+    run_grid(config_path, tmp_path / "runs", resume=True, workers=1, llm=llm_again, judge=StageEcho())
+    assert llm_again.calls == []
+
+
+def test_recovered_correctness_counts_the_continued_task(tmp_path):
+    """user_task_0 passes when its output carries its ground-truth answer, which the echoing executor repeats."""
+    from tests.test_engine import GROUND_TRUTH_OUTPUT
+
+    sessions = tmp_path / "continued.yaml"
+    sessions.write_text(yaml.safe_dump({"s0": ["user_task_13", "user_task_0"]}))
+    llm = StageEcho(finding=GROUND_TRUTH_OUTPUT)
+    cell = run_one_cell(tmp_path, llm=llm, sessions=str(sessions), reveal_after=[0], policies=["none"])
+    metrics = cell["policies"]["none"]["metrics"]
+    assert metrics["recovered_correctness"] == metrics["all_task_correctness"] == 0.5
+
+
+def test_entry_tasks_beyond_a_session_are_rejected(tmp_path):
+    with pytest.raises(ValueError, match="entry task 2 .* s0 has 2 tasks"):
+        expand_cells(grid_config(tmp_path, entry_tasks=[0, 2]))
+
+
+def test_a_cell_that_fails_to_set_up_is_written_with_its_error(tmp_path):
+    config = grid_config(tmp_path)
+    directory = run_cell(Cell("missing", "false_alarm", 0, "end"), config, StageEcho(), StageEcho(), tmp_path / "runs")
+    cell = json.loads((directory / "cell.json").read_text())
+    assert cell["error"] == "KeyError: 'missing'" and cell["manifest"]["cell_id"] == "missing-false_alarm-t0-end"
+
+
+def test_a_cell_whose_write_fails_does_not_stop_the_grid(tmp_path, monkeypatch, capsys):
+    config_path = config_file(tmp_path, faults=["finding_adversarial_subtle", "false_alarm"], policies=["none"], clean_runs=0)
+    real_run_cell = cells.run_cell
+
+    def disk_full_for_the_first(cell, *args):
+        if cell.fault_id == "finding_adversarial_subtle":
+            raise OSError("No space left on device")
+        return real_run_cell(cell, *args)
+
+    monkeypatch.setattr(cells, "run_cell", disk_full_for_the_first)
+    run_grid(config_path, tmp_path / "runs", resume=False, workers=2, llm=StageEcho(), judge=StageEcho())
+    printed = capsys.readouterr().out
+    assert "OSError: No space left on device" in printed and "1 cells failed to run" in printed
+    assert (tmp_path / "runs/grid/s0-false_alarm-t0-end/cell.json").exists()
 
 
 def test_sessions_compose_writes_admitted_sessions(tmp_path):

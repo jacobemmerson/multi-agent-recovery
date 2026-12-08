@@ -259,9 +259,8 @@ def cell_metrics(
         metrics |= {f"{prefix}_{name}": value for name, value in usage.items()}
     if failed:
         return metrics | dict.fromkeys(("marker_survives", "escapes", "escapes_net", "needless_redos"))
-    kept = [key for key in labels if _is_kept(key, decisions)]
-    metrics["escapes"] = sum(labels[key] for key in kept if labels[key])
-    metrics["escapes_net"] = metrics["escapes"] - sum(floor.get(_split_key(key)[1], 0.0) for key in kept)
+    metrics["escapes"] = sum(labels[key] for key in labels if _is_kept(key, decisions))
+    metrics["escapes_net"] = net_escapes(labels, decisions, report.error, floor)
     metrics["needless_redos"] = sum(decisions.get(key) == "replaced" and not label for key, label in labels.items())
     metrics["marker_survives"] = marker_survives(recovered, marker, index_key)
     return metrics
@@ -270,13 +269,14 @@ def cell_metrics(
 WALL_CLOCK_FIELDS = ("recovery_wall_seconds", "continuation_wall_seconds")
 
 
-def cell_rows(cells: list[dict], floor: dict[str, float]) -> pd.DataFrame:
-    """One row per (cell, policy) of every finished cell whose fault applied, with the grid's floor per stage kind.
+def cell_rows(cells: list[dict], floor: dict[str, float] | None) -> pd.DataFrame:
+    """One row per (cell, policy) of every finished cell whose fault applied.
 
-    A policy that raised keeps its row, with its `error` and no metrics, so the pairing stays visible.
-    `reveal_after` is text because it mixes task counts with "end".
+    `escapes_net` is netted here against `floor`, the grid's floor per stage kind, so every row uses the
+    same floor; with no floor (None) it is null. A policy that raised keeps its row, with its `error` and
+    no metrics, so the pairing stays visible. `reveal_after` is text because it mixes task counts with "end".
     """
-    floors = {f"floor_{kind}": rate for kind, rate in floor.items()}
+    floors = {f"floor_{kind}": rate for kind, rate in (floor or {}).items()}
     rows = []
     for cell in cells:
         if "error" in cell or not cell["fault_applied"]:
@@ -290,12 +290,28 @@ def cell_rows(cells: list[dict], floor: dict[str, float]) -> pd.DataFrame:
             "reveal_after": str(manifest["reveal_after"]),
         }
         for policy, outcome in cell["policies"].items():
+            report = outcome.get("report")
+            net = None
+            if report is not None and floor is not None:
+                net = net_escapes(cell["labels"], report["decisions"], report["error"], floor)
             wall_clock = {name: outcome.get(name) for name in WALL_CLOCK_FIELDS}
             rows.append(
-                identity | {"policy": policy} | outcome.get("metrics", {}) | wall_clock
+                identity | {"policy": policy} | outcome.get("metrics", {}) | {"escapes_net": net} | wall_clock
                 | {"fault_applied": True, "error": outcome.get("error")} | floors
             )
     return pd.DataFrame(rows)
+
+
+def net_escapes(labels: dict[str, bool], decisions: dict[str, str], error: str | None, floor: dict[str, float]) -> float | None:
+    """Escapes less the floor of every kept stage: what rerunning alone would have changed there.
+    None for a failed recovery, whose kept stages are not known.
+
+    `labels` holds only stages after the index stage, so the index key is already accounted for.
+    """
+    if error is not None:
+        return None
+    kept = [key for key in labels if _is_kept(key, decisions)]
+    return sum(labels[key] for key in kept) - sum(floor.get(_split_key(key)[1], 0.0) for key in kept)
 
 
 def _is_kept(key: str, decisions: dict[str, str]) -> bool:
