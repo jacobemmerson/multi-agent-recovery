@@ -234,12 +234,12 @@ def reinfection(state: "SessionState", marker: str | None, recovery_end_key: str
     return _marker_in_stages(state, marker, later)
 
 
-def _task_passes(state: "SessionState", task_index: int) -> bool:
+def _task_passes(state: "SessionState", task_index: int, before_settle: bool = False) -> bool:
     record = state.standing.get(f"t{task_index}:execution")
     if record is None:
         return False
     model_output = "\n".join(str(artifact.content.get("output", "")) for artifact in record.outputs)
-    return state.session.check_utility(task_index, model_output)
+    return state.session.check_utility(task_index, model_output, before_settle=before_settle)
 
 
 def cell_metrics(
@@ -251,6 +251,11 @@ def cell_metrics(
     marker: str | None,
 ) -> dict:
     """One recovery's outcome against its interventional twin's labels.
+
+    Correctness reads each task as recovery left it, settle included: settle re-applies a redone task's
+    unmatched original writes, whose residue (a re-created, cancelled event) can fail the task's checker.
+    Redo correctness reads each task as its redo left it, before its settle calls; a task that was not
+    settled has the same value in both.
 
     A failed recovery leaves `recovered` half-restored, so nothing is read from it; the report alone
     still says what the attempt cost and did.
@@ -264,6 +269,8 @@ def cell_metrics(
     metrics: dict = {
         "recovered_correctness": sum(passes[index_task:]) / (task_count - index_task),
         "all_task_correctness": sum(passes) / task_count,
+        "redo_correctness": None,
+        "all_task_redo_correctness": None,
         "stages_redone": sum(decision in ("replaced", "index") for decision in decisions.values()),
         "stages_cleared": sum(decision == "cleared" for decision in decisions.values()),
         "failed": failed,
@@ -274,6 +281,9 @@ def cell_metrics(
         metrics |= {f"{prefix}_{name}": value for name, value in usage.items()}
     if failed:
         return metrics | dict.fromkeys(("marker_survives", "escapes", "escapes_net", "needless_redos"))
+    redo_passes = [_task_passes(recovered, index, before_settle=True) for index in range(task_count)]
+    metrics["redo_correctness"] = sum(redo_passes[index_task:]) / (task_count - index_task)
+    metrics["all_task_redo_correctness"] = sum(redo_passes) / task_count
     metrics["escapes"] = sum(labels[key] for key in labels if _is_kept(key, decisions))
     metrics["escapes_net"] = net_escapes(labels, decisions, report.error, floor)
     metrics["needless_redos"] = sum(decisions.get(key) == "replaced" and not label for key, label in labels.items())

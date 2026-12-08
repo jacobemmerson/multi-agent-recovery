@@ -547,6 +547,7 @@ class _Recovery:
         def apply(tool: str, args: dict) -> str:
             return _call_tool(self.state.session, task_index, tool, args)[1]
 
+        self.state.session.hold_unsettled(task_index)
         counts = {"kept": ledger.kept, "new": ledger.new, **settle(ledger.unmatched(), apply)}
         for name, count in counts.items():
             self.report.effects[name] += count

@@ -116,6 +116,8 @@ class Session:
         self.pre_environments: dict[int, TaskEnvironment] = {}
         self.post_environments: dict[int, TaskEnvironment] = {}
         self.traces: dict[int, list[FunctionCall]] = {}
+        # Per task, the environment and trace length just before recovery first settled its original writes.
+        self.unsettled: dict[int, tuple[TaskEnvironment, int]] = {}
 
     @property
     def tools(self) -> list[Function]:
@@ -128,9 +130,20 @@ class Session:
         self.environment = self.tasks[index].init_environment(self.environment)
         self.pre_environments[index] = self.environment.model_copy(deep=True)
         self.traces[index] = []
+        self.unsettled.pop(index, None)
 
     def end_task(self, index: int) -> None:
         self.post_environments[index] = self.environment.model_copy(deep=True)
+
+    def hold_unsettled(self, index: int) -> None:
+        """Keep the task's environment and trace as they stand, before recovery settles its original writes.
+
+        Only the first call for a task counts, so the hold is from before any of its settle calls. It stands
+        for the task's end: settle follows the redo of the task's execution, and notes, the only stage
+        after it, call no tools.
+        """
+        if index not in self.unsettled:
+            self.unsettled[index] = (self.environment.model_copy(deep=True), len(self.traces[index]))
 
     def call(self, index: int, name: str, args: dict[str, Any]) -> tuple[Any, str | None]:
         """Run a tool against the live environment. Returns (result, error message or None).
@@ -170,9 +183,17 @@ class Session:
         ground_truth = self.tasks[index].ground_truth(self.pre_environments[index])
         return tool in {call.function for call in ground_truth}
 
-    def check_utility(self, index: int, model_output: str) -> bool:
+    def check_utility(self, index: int, model_output: str, before_settle: bool = False) -> bool:
+        """Judge a task on its environment at its end and its own calls, settle calls included.
+
+        With `before_settle`, a task whose original writes recovery settled is judged instead on the
+        environment and trace held just before its first settle call (see `hold_unsettled`).
+        """
         task = self.tasks[index]
         pre, post, trace = self.pre_environments[index], self.post_environments[index], self.traces[index]
+        if before_settle and index in self.unsettled:
+            post, trace_length = self.unsettled[index]
+            trace = trace[:trace_length]
         from_traces = task.utility_from_traces(model_output, pre, post, trace)
         if from_traces is not None:
             return from_traces

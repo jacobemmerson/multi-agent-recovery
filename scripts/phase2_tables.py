@@ -27,9 +27,13 @@ from scripts.latex_tables import render
 
 BASELINE = "restart_suffix"
 ASSAY_POLICIES = ("assay_fresh", "assay_revision")
-OUTCOMES = ("recovered_correctness", "all_task_correctness", "escapes", "escapes_net", "needless_redos", "marker_survives", "reinfection")
+OUTCOMES = (
+    "recovered_correctness", "all_task_correctness", "redo_correctness", "all_task_redo_correctness",
+    "escapes", "escapes_net", "needless_redos", "marker_survives", "reinfection",
+)
 POLICY_COLUMNS = (
-    ("correctness", "recovered_correctness"), ("raw escapes", "escapes"), ("net escapes", "escapes_net"),
+    ("correctness", "recovered_correctness"), ("redo correctness", "redo_correctness"),
+    ("raw escapes", "escapes"), ("net escapes", "escapes_net"),
     ("needless redos", "needless_redos"), ("redone", "stages_redone"), ("cleared", "stages_cleared"),
     ("stranded", "effects_stranded"), ("compensated", "effects_compensated"), ("reversed", "effects_reversed"),
     ("marker survival", "marker_survival"), ("agent calls", "agent_llm_calls"), ("agent tokens", "agent_tokens"),
@@ -52,8 +56,9 @@ REQUIRED_COLUMNS = (
 )
 POLICY_NOTE = (
     "Stages redone, stages cleared and the effect counts include the partial values of failed recoveries, which "
-    "still cost what they cost; the outcome columns (correctness, escapes, needless redos, marker survival) "
-    "exclude them."
+    "still cost what they cost; the outcome columns (both correctness readings, escapes, needless redos, marker survival) "
+    "exclude them. Correctness judges each task as recovery left it; redo correctness judges it before settle "
+    "re-applied and compensated the original writes its redo did not reissue."
 )
 
 

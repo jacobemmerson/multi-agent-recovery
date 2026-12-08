@@ -12,7 +12,8 @@ POLICIES = ["none", "restart_suffix", "assay_fresh", "assay_revision"]
 def row(session="s0", cell="c0", policy="none", **fields) -> dict:
     defaults = {
         "session_id": session, "cell_id": cell, "fault_id": "finding_adversarial_subtle", "reveal_after": "end",
-        "policy": policy, "recovered_correctness": 1.0, "all_task_correctness": 1.0, "escapes": 0.0, "escapes_net": 0.0, "needless_redos": 0,
+        "policy": policy, "recovered_correctness": 1.0, "all_task_correctness": 1.0,
+        "redo_correctness": 1.0, "all_task_redo_correctness": 1.0, "escapes": 0.0, "escapes_net": 0.0, "needless_redos": 0,
         "stages_redone": 0, "stages_cleared": 0, "failed": False, "error": None, "marker_survives": False,
         "effects_stranded": 0, "effects_compensated": 0, "effects_reversed": 0,
         "agent_llm_calls": 0, "agent_prompt_tokens": 0, "agent_completion_tokens": 0,
@@ -40,6 +41,16 @@ def test_prepare_sums_tokens_and_nulls_the_outcomes_of_failed_and_errored_rows()
     for column in ("recovered_correctness", "escapes", "escapes_net", "needless_redos", "marker_survives"):
         assert prepared[column][1:].isna().all(), column
     assert prepared["agent_tokens"][1] == 7, "a failed recovery still cost what it cost"
+
+
+def test_redo_correctness_is_an_outcome_shown_beside_correctness():
+    prepared = frame([row(recovered_correctness=0.0), row(cell="c1", failed=True, redo_correctness=1.0, all_task_redo_correctness=1.0)])
+    assert {"redo_correctness", "all_task_redo_correctness"} <= set(tables.REQUIRED_COLUMNS)
+    assert math.isnan(prepared["redo_correctness"][1]) and math.isnan(prepared["all_task_redo_correctness"][1])
+    formatted = tables.format_policy_table(tables.policy_summary(prepared))
+    columns = list(formatted.columns)
+    assert columns[columns.index("correctness") + 1] == "redo correctness"
+    assert formatted.loc["none", "correctness"].startswith("0.00") and formatted.loc["none", "redo correctness"].startswith("1.00")
 
 
 def test_marker_survival_is_read_for_adversarial_faults_only():

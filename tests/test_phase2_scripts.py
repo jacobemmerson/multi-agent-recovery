@@ -2,7 +2,7 @@ import json
 
 import pandas as pd
 
-from mar.cells import run_grid
+from mar.cells import aggregate_cells, run_grid
 from scripts import phase2_figure, phase2_tables
 from tests.test_cells import StageEcho, config_file
 from tests.test_phase2_tables import notice_rows
@@ -34,6 +34,16 @@ def test_tables_script_writes_every_table_for_a_grid_notice_parquet_and_delay_sw
     assert all(name in policy for name in ALL_POLICIES) and "restart_suffix" in policy
     assert r"\begin{tabular}" in (out / "by_fault_grid.tex").read_text()
     assert "Traceback" not in capsys.readouterr().out
+
+
+def test_cell_rows_carry_both_correctness_readings_into_the_policy_table(tmp_path):
+    grid = run_small_grid(tmp_path)
+    rows = aggregate_cells(grid, tmp_path / "cells.parquet")
+    assert {"redo_correctness", "all_task_redo_correctness"} <= set(rows.columns)
+    out = tmp_path / "tables"
+    phase2_tables.main(["--grid", str(grid), "--out", str(out)])
+    header = (out / "policy_grid.md").read_text().splitlines()[4]
+    assert "| correctness | redo correctness |" in header
 
 
 def test_tables_script_with_empty_or_missing_inputs_says_so_and_does_not_fail(tmp_path, capsys):
