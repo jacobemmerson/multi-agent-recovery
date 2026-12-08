@@ -13,7 +13,7 @@ import pandas as pd
 
 from mar.agents import load_prompt
 from mar.artifacts import Artifact, ProvenanceGraph, artifact_text
-from mar.llm import LLMClient
+from mar.llm import EndpointError, LLMClient
 from mar.stages import StageRecord
 
 
@@ -75,6 +75,7 @@ def judge_stage(original: StageRecord, redone: StageRecord, llm: LLMClient, task
     """Whether a redone stage differs from the original for the stages downstream.
 
     A judge call that raises also counts as a difference: recovery then replaces the stage rather than stop.
+    An endpoint outage is not a verdict and propagates.
     """
     user = (
         f"Task given to the pipeline:\n{task_prompt}\n\n"
@@ -84,14 +85,19 @@ def judge_stage(original: StageRecord, redone: StageRecord, llm: LLMClient, task
     )
     try:
         return _verdict(llm, "stage_judge", user)
+    except EndpointError:
+        raise
     except Exception as error:  # noqa: BLE001 -- any judge failure is a difference, never a crash
         return {"differs": True, "reason": f"judge_error: {type(error).__name__}: {error}"}
 
 
 def texts_equivalent(a: str, b: str, llm: LLMClient) -> bool:
-    """Whether two free-text tool arguments have the same effect; a malformed or failed call says no."""
+    """Whether two free-text tool arguments have the same effect; a malformed or failed call says no.
+    An endpoint outage is not a verdict and propagates."""
     try:
         return not _verdict(llm, "effect_judge", f"Text A:\n{a}\n\nText B:\n{b}")["differs"]
+    except EndpointError:
+        raise
     except Exception:  # noqa: BLE001 -- an unjudged write counts as new, never as a crash
         return False
 

@@ -17,7 +17,7 @@ from mar.env import TOOL_ACTION_CLASSES
 from mar.faults import FaultTemplate, inject, position_for
 from mar.judge import judge_stage, texts_equivalent
 from mar.ledger import EffectLedger, settle
-from mar.llm import LLMClient, LLMResponse
+from mar.llm import EndpointError, LLMClient, LLMResponse
 from mar.recovery import Policy
 from mar.run import _stringify, read_only_tools
 from mar.session import Session
@@ -218,9 +218,14 @@ def run_stage(
 
 
 def _run_agent(record: StageRecord, run: Callable[[], list[Any]]) -> list[Any] | None:
-    """Run one agent call; on failure store the error in the record and return None."""
+    """Run one agent call; on failure store the error in the record and return None.
+
+    An endpoint outage is not the agent's failure, so it propagates and the caller reruns the work.
+    """
     try:
         return run()
+    except EndpointError:
+        raise
     except Exception as error:  # noqa: BLE001 -- any agent failure ends only this stage; the session goes on
         record.error = f"{type(error).__name__}: {error}"
         return None
@@ -349,10 +354,11 @@ def run_faulted_session(
     return FaultedRun(state, prefault, index_artifact_id=index_artifact_id, index_key=index_key, applied=True)
 
 
-def run_twin(faulted: FaultedRun, llm: LLMClient) -> SessionState:
-    """The interventional twin: the session rerun from the injection point with no fault, to its end."""
+def run_twin(faulted: FaultedRun, llm: LLMClient, *, stop_after_task: int | None = None) -> SessionState:
+    """The interventional twin: the session rerun from the injection point with no fault, through
+    `stop_after_task` (the end of the session when None)."""
     twin = faulted.prefault.fork()
-    stages = _stages(twin, None)
+    stages = _stages(twin, stop_after_task)
     index_position = [stage_key(index, kind) for index, kind in stages].index(faulted.index_key)
     _run_stages(twin, llm, stages[index_position + 1 :])
     return twin

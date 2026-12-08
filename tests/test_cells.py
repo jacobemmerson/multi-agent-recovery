@@ -267,10 +267,10 @@ def test_endpoint_error_marks_the_cell_and_resume_reruns_only_it(tmp_path, monke
     config_path = config_file(tmp_path, faults=["finding_adversarial_subtle", "false_alarm"], policies=["none"])
     real_twin = cells.run_twin
 
-    def twin_unless_false_alarm(faulted, llm):
+    def twin_unless_false_alarm(faulted, llm, **options):
         if faulted.index_artifact_id and faulted.state.artifacts()[faulted.index_artifact_id].content.get("fault"):
             raise ConnectionError("endpoint unreachable")
-        return real_twin(faulted, llm)
+        return real_twin(faulted, llm, **options)
 
     monkeypatch.setattr(cells, "run_twin", twin_unless_false_alarm)
     run_grid(config_path, tmp_path / "runs", resume=False, workers=2, llm=StageEcho(), judge=StageEcho())
@@ -311,10 +311,10 @@ def test_aggregate_has_one_row_per_cell_and_policy_with_floors(tmp_path, monkeyp
     config_path = config_file(tmp_path, faults=faults, policies=["none", "restart_suffix"])
     real_twin = cells.run_twin
 
-    def twin_failing_for_plan_faults(faulted, llm):
+    def twin_failing_for_plan_faults(faulted, llm, **options):
         if faulted.index_key == "t0:planning":
             raise ConnectionError("endpoint unreachable")
-        return real_twin(faulted, llm)
+        return real_twin(faulted, llm, **options)
 
     monkeypatch.setattr(cells, "run_twin", twin_failing_for_plan_faults)
     llm = StageEcho(finding=FINDING_WITHOUT_EMAIL)

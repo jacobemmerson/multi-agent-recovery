@@ -63,3 +63,46 @@ def test_real_client_is_built_with_a_request_timeout_and_retries(monkeypatch):
     monkeypatch.setenv("TRITONAI_API_KEY", "k")
     assert OpenAICompatibleClient("m").client == "client"
     assert seen["timeout"] == REQUEST_TIMEOUT_SECONDS == 120 and seen["max_retries"] == 3
+
+
+def _raising_openai(error):
+    def create(**kwargs):
+        raise error
+
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+
+def _status_error(cls, status):
+    import httpx
+
+    response = httpx.Response(status, request=httpx.Request("POST", "http://x/chat/completions"))
+    return cls(f"status {status}", response=response, body=None)
+
+
+def test_transient_endpoint_failures_raise_endpoint_error():
+    import httpx
+    import openai
+    import pytest
+
+    from mar.llm import EndpointError
+
+    request = httpx.Request("POST", "http://x/chat/completions")
+    transient = [
+        openai.APIConnectionError(request=request),
+        openai.APITimeoutError(request=request),
+        _status_error(openai.RateLimitError, 429),
+        _status_error(openai.InternalServerError, 503),
+    ]
+    for error in transient:
+        with pytest.raises(EndpointError) as raised:
+            OpenAICompatibleClient("m", client=_raising_openai(error)).complete([])
+        assert raised.value.__cause__ is error
+
+
+def test_deterministic_api_errors_are_not_endpoint_errors():
+    import openai
+    import pytest
+
+    error = _status_error(openai.BadRequestError, 400)
+    with pytest.raises(openai.BadRequestError):
+        OpenAICompatibleClient("m", client=_raising_openai(error)).complete([])

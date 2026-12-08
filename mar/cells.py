@@ -31,7 +31,7 @@ from mar.engine import (
     run_twin,
 )
 from mar.faults import FaultTemplate, load_templates
-from mar.llm import LLMClient
+from mar.llm import EndpointError, LLMClient
 from mar.metrics import cell_metrics, cell_rows, contamination_labels, stage_noise_floor
 from mar.recovery import SESSION_POLICIES
 from mar.run import build_manifest, run_jobs
@@ -162,7 +162,7 @@ def _measure(
     }
     if not faulted.applied:
         return measured
-    twin = run_twin(faulted, llm)
+    twin = run_twin(faulted, llm, stop_after_task=stop_after_task)
     label_usage = _zero_usage()
     label_judge = _MeteredLLM(judge, lambda name, amount: label_usage.update({name: label_usage[name] + amount}))
     labels = contamination_labels(faulted.state, twin, label_judge, faulted.index_key)
@@ -192,6 +192,7 @@ def _recover_under(
     """One policy on its own fork of the faulted state, so no policy sees another's changes.
 
     A failed recovery is not continued: its state is only meaningful when the report has no error.
+    An endpoint outage propagates to the cell: a paired cell missing one policy is not usable.
     """
     try:
         state = faulted.state.fork()
@@ -213,6 +214,8 @@ def _recover_under(
             "recovery_records": _records(state.history[first_record:first_continued]),
             "continuation_records": _records(state.history[first_continued:]),
         }
+    except EndpointError:
+        raise
     except Exception as error:  # noqa: BLE001 -- one policy's failure must not cost the others
         return {"error": f"{type(error).__name__}: {error}"}
 
@@ -264,7 +267,8 @@ def _write_floor(config: SessionGridConfig, session_ids: list[str], grid_dir: Pa
     """The grid's noise floor from the clean runs of `session_ids`, written once every clean run exists.
 
     On --resume an existing floor is kept if it covers these sessions; one from a shorter --limit run that
-    does not cover them is recomputed over all of them.
+    does not cover them is recomputed over all of them. A missing clean run or an endpoint outage while
+    judging leaves no floor; cells then run with an empty floor, and --resume computes it.
     """
     path = _floor_path(grid_dir)
     if resume and path.exists() and set(session_ids) <= set(json.loads(path.read_text())["sessions"]):
@@ -273,9 +277,14 @@ def _write_floor(config: SessionGridConfig, session_ids: list[str], grid_dir: Pa
     if not all(run_path.exists() for run_paths in paths.values() for run_path in run_paths):
         print("noise floor not written: a clean run is missing; rerun with --resume", flush=True)
         return
-    session_floors = [
-        stage_noise_floor([_load_clean_run(run_path, config) for run_path in run_paths], judge) for run_paths in paths.values()
-    ]
+    try:
+        session_floors = [
+            stage_noise_floor([_load_clean_run(run_path, config) for run_path in run_paths], judge)
+            for run_paths in paths.values()
+        ]
+    except EndpointError as error:
+        print(f"noise floor not written: {type(error).__name__}: {error}; rerun with --resume", flush=True)
+        return
     write_json_atomic(path, {"sessions": session_ids, "clean_runs": config.clean_runs, "floor": _mean_floor(session_floors)})
 
 
