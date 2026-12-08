@@ -83,19 +83,20 @@ def ordered_policies(frame: pd.DataFrame) -> list[str]:
     return [name for name in SESSION_POLICIES if name in set(frame["policy"])]
 
 
-def policy_summary(frame: pd.DataFrame) -> pd.DataFrame:
+def policy_summary(frame: pd.DataFrame, paired: tuple[str, ...] = PAIRED_METRICS) -> pd.DataFrame:
     """Per policy: cell and failed counts, each metric's mean with interval, and for the primary metrics
     the paired difference against restart_suffix. Columns are `<metric>`, `<metric>_lo`, `<metric>_hi`
-    and `<metric>_vs_restart_suffix` with the same suffixes."""
+    and `<metric>_vs_restart_suffix` with the same suffixes. Paired differences are computed only for the
+    metrics in `paired`; a table that does not show them passes ()."""
     rows = {}
     for policy in ordered_policies(frame):
         own = frame[frame["policy"] == policy]
         summary: dict[str, float] = {"cells": len(own), "failed": int(own["failed"].sum())}
         for _, column in POLICY_COLUMNS:
             summary |= dict(zip((column, f"{column}_lo", f"{column}_hi"), mean_interval(own, column)))
-        for column in PAIRED_METRICS:
-            paired = paired_or_nan(frame, column, policy, BASELINE)
-            summary |= dict(zip((f"{column}_vs_{BASELINE}", f"{column}_vs_{BASELINE}_lo", f"{column}_vs_{BASELINE}_hi"), paired))
+        for column in paired:
+            difference = paired_or_nan(frame, column, policy, BASELINE)
+            summary |= dict(zip((f"{column}_vs_{BASELINE}", f"{column}_vs_{BASELINE}_lo", f"{column}_vs_{BASELINE}_hi"), difference))
         rows[policy] = summary
     return pd.DataFrame.from_dict(rows, orient="index").rename_axis("policy")
 
@@ -135,17 +136,39 @@ def by_fault(frame: pd.DataFrame) -> pd.DataFrame:
     """A compact policy table per fault: correctness, raw and net escapes, agent tokens."""
     rows = {}
     for fault_id in sorted(set(frame["fault_id"])):
-        summary = policy_summary(frame[frame["fault_id"] == fault_id])
+        summary = policy_summary(frame[frame["fault_id"] == fault_id], paired=())
         shown = format_columns(summary, {name: LABEL[name] for name in ("correctness", "raw escapes", "net escapes", "agent tokens")})
         rows |= {(fault_id, policy): shown.loc[policy] for policy in shown.index}
     return pd.DataFrame.from_dict(rows, orient="index").rename_axis(["fault", "policy"])
 
 
-def false_alarm_table(frame: pd.DataFrame) -> pd.DataFrame:
-    """What acting on a reveal that names a clean artifact costs, per policy."""
-    summary = policy_summary(frame[frame["fault_id"] == "false_alarm"])
-    names = ("redone", "cleared", "needless redos", "agent tokens", "correctness")
-    return format_columns(summary, {name: LABEL[name] for name in names}) if len(summary) else pd.DataFrame()
+def false_alarm_table(frame: pd.DataFrame, facts: pd.DataFrame) -> pd.DataFrame:
+    """What acting on a reveal that names a clean artifact costs, per policy.
+
+    Nothing is contaminated in a false alarm, so the contamination labels are noise and the `needless_redos`
+    metric (which needs them) is not used: a needless redo is every stage after the index whose decision was
+    `replaced`, read from the stored decisions. `stages redone after the index` is replaced plus cleared,
+    the stages whose redo ran, so it ties out with the cleared column.
+    """
+    alarms = frame[frame["fault_id"] == "false_alarm"].merge(
+        facts[["session_id", "cell_id", "policy", "replaced_after_index", "cleared_after_index"]], on=["session_id", "cell_id", "policy"]
+    )
+    if alarms.empty:
+        return pd.DataFrame()
+    alarms["needless_replaced"] = alarms["replaced_after_index"].where(~alarms["failed"])
+    alarms["redone_after_index"] = (alarms["replaced_after_index"] + alarms["cleared_after_index"]).where(~alarms["failed"])
+    columns = {
+        "stages redone after the index": "redone_after_index", "cleared": "stages_cleared", "needless redos": "needless_replaced",
+        "agent tokens": "agent_tokens", "correctness": "recovered_correctness",
+    }
+    rows = {
+        policy: {
+            name: interval_text(*mean_interval(alarms[alarms["policy"] == policy], column), digits_for(column))
+            for name, column in columns.items()
+        }
+        for policy in ordered_policies(alarms)
+    }
+    return pd.DataFrame.from_dict(rows, orient="index").rename_axis("policy")
 
 
 def _notice_values(rows: pd.DataFrame) -> pd.DataFrame:
@@ -202,7 +225,7 @@ def delay_table(frame: pd.DataFrame) -> pd.DataFrame:
     """Per reveal point and policy: correctness, re-infection rate, and what continuing and recovering cost."""
     table = {}
     for point in sorted(set(frame["reveal_after"]), key=reveal_order):
-        summary = policy_summary(frame[frame["reveal_after"] == point])
+        summary = policy_summary(frame[frame["reveal_after"] == point], paired=())
         extra = {}
         for policy in summary.index:
             own = frame[(frame["reveal_after"] == point) & (frame["policy"] == policy)]
@@ -242,24 +265,39 @@ def cell_facts(cells: list[dict]) -> pd.DataFrame:
                 "propagated": any(cell["labels"].values()),
                 "stages_in_session": len(standing), "tool_calls_in_session": sum(len(record["tool_calls"]) for record in standing.values()),
                 "stages_walked": len(decisions), "stages_replayed": len(replayed),
+                "replaced_after_index": list(decisions.values()).count("replaced"),
+                "cleared_after_index": list(decisions.values()).count("cleared"),
                 "tool_calls_replayed": sum(calls[key] for key in replayed),
             })
     return pd.DataFrame(rows)
 
 
+COMPLEXITY_NOTE = (
+    "Measured from cell.json: stages walked (the report's decisions), stages replayed (reused and cleared stages), "
+    "redo LLM calls, judge calls and stages redone + cleared. Tool calls replayed is a lower bound: only the replay "
+    "that restores a reused or cleared stage is stored, not the comparison replay that decides whether a stage "
+    "is unchanged. snapshots held and environment copies are not stored (one snapshot per stage is the design, "
+    "not a measurement), so they are printed as 'not stored'. Bound G is the stages and bound A the tool calls "
+    "of the session."
+)
+
+
 def complexity_table(frame: pd.DataFrame, facts: pd.DataFrame) -> pd.DataFrame:
-    """Per-cell means of the measured counts beside the design's bounds: G stages and A tool calls in the
-    session. Snapshots held is one per stage, so it equals G by construction."""
+    """Per-cell means of the stored counts beside the design's bounds: G stages and A tool calls in the
+    session. A quantity that is not stored is labelled so, never filled in with its bound."""
     merged = frame.merge(facts, on=["session_id", "cell_id", "policy"])
     merged["redos"] = merged["stages_redone"] + merged["stages_cleared"]
     columns = {
-        "stages walked": "stages_walked", "stages replayed": "stages_replayed", "tool calls replayed": "tool_calls_replayed",
-        "snapshots held": "stages_in_session", "redo LLM calls": "agent_llm_calls", "judge calls": "judge_llm_calls",
-        "stages redone + cleared": "redos", "bound G": "stages_in_session", "bound A": "tool_calls_in_session",
+        "stages walked": "stages_walked", "stages replayed": "stages_replayed",
+        "tool calls replayed (lower bound)": "tool_calls_replayed", "redo LLM calls": "agent_llm_calls",
+        "judge calls": "judge_llm_calls", "stages redone + cleared": "redos", "bound G": "stages_in_session",
+        "bound A": "tool_calls_in_session",
     }
     means = merged.groupby("policy")[list(set(columns.values()))].mean()
     ordered = means.loc[[name for name in SESSION_POLICIES if name in means.index]]
-    return pd.DataFrame({name: ordered[column] for name, column in columns.items()}).rename_axis("policy")
+    table = pd.DataFrame({name: ordered[column] for name, column in columns.items()}).rename_axis("policy")
+    table.insert(list(columns).index("redo LLM calls"), "snapshots held", "not stored")
+    return table
 
 
 def judge_share(rows: pd.DataFrame) -> str:
@@ -331,14 +369,17 @@ def load_grid(grid_dir: Path, scratch: Path) -> Grid | None:
     return Grid(grid_dir.name, frame, facts, grid_header(grid_dir.name, cells, frame))
 
 
-def write_table(out: Path, stem: str, caption: str, header: str, parts: dict[str, pd.DataFrame], latex: bool = True) -> None:
+def write_table(
+    out: Path, stem: str, caption: str, header: str, parts: dict[str, pd.DataFrame], latex: bool = True, note: str = ""
+) -> None:
     """<stem>.md with every non-empty part, and <stem>.tex (one table environment per part) when `latex`."""
     parts = {title: table for title, table in parts.items() if not table.empty}
     if not parts:
         print(f"{stem}: no data, table skipped")
         return
     sections = [(f"## {title}\n\n" if title else "") + markdown(table) for title, table in parts.items()]
-    (out / f"{stem}.md").write_text(f"# {caption}\n\n{header}\n\n" + "\n\n".join(sections) + "\n")
+    footer = f"\n\n{note}" if note else ""
+    (out / f"{stem}.md").write_text(f"# {caption}\n\n{header}\n\n" + "\n\n".join(sections) + footer + "\n")
     if latex:
         label = re.sub(r"\W+", "_", stem)
         (out / f"{stem}.tex").write_text("\n".join(
@@ -357,9 +398,9 @@ def write_grid_tables(grid: Grid, out: Path) -> None:
                     {"": format_policy_table(summary)}, latex=False)
     write_table(out, f"by_fault_{name}", f"Policies by fault on {name}.", grid.header, {"": by_fault(grid.frame)})
     write_table(out, f"false_alarm_{name}", f"False alarms on {name}: the cost of acting on a clean artifact.", grid.header,
-                {"": false_alarm_table(grid.frame)})
+                {"": false_alarm_table(grid.frame, grid.facts)})
     write_table(out, f"complexity_{name}", f"Measured counts per cell beside the bounds on {name}.", grid.header,
-                {"": complexity_table(grid.frame, grid.facts)})
+                {"": complexity_table(grid.frame, grid.facts)}, note=COMPLEXITY_NOTE)
     write_table(out, f"break_even_{name}", f"Break-even inputs on {name}, assay against restart_suffix.", grid.header,
                 {"": break_even_table(grid.frame)})
 

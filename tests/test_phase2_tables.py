@@ -127,15 +127,27 @@ def test_by_fault_reports_a_compact_row_per_fault_and_policy():
     assert table.loc[("finding_adversarial_subtle", "none"), "raw escapes"].startswith("1.00 [")
 
 
-def test_false_alarm_table_uses_only_false_alarm_cells():
+def false_alarm_facts(counts: dict) -> pd.DataFrame:
+    return pd.DataFrame([{"session_id": "s0", "cell_id": cell, "policy": policy, **fields} for (cell, policy), fields in counts.items()])
+
+
+def test_false_alarm_table_counts_replaced_stages_from_decisions_whatever_the_labels_say():
+    """The needless_redos metric is 0 here, as when noise labelled the redone stages contaminated."""
     rows = [
-        row(policy="restart_suffix", fault_id="false_alarm", stages_redone=8, needless_redos=8, agent_prompt_tokens=500),
+        row(policy="restart_suffix", fault_id="false_alarm", stages_redone=9, needless_redos=0, agent_prompt_tokens=500),
         row(cell="c1", policy="restart_suffix", stages_redone=2, agent_prompt_tokens=50),
-        row(policy="assay_fresh", fault_id="false_alarm", stages_redone=1, stages_cleared=7, needless_redos=0),
+        row(policy="assay_fresh", fault_id="false_alarm", stages_redone=2, stages_cleared=6, needless_redos=0),
     ]
-    table = tables.false_alarm_table(frame(rows))
-    assert table.loc["restart_suffix", "redone"].startswith("8.00") and table.loc["restart_suffix", "agent tokens"].startswith("500 [")
-    assert table.loc["assay_fresh", "cleared"].startswith("7.00")
+    facts = false_alarm_facts({
+        ("c0", "restart_suffix"): {"replaced_after_index": 8, "cleared_after_index": 0},
+        ("c1", "restart_suffix"): {"replaced_after_index": 1, "cleared_after_index": 0},
+        ("c0", "assay_fresh"): {"replaced_after_index": 1, "cleared_after_index": 6},
+    })
+    table = tables.false_alarm_table(frame(rows), facts)
+    restart, assay = table.loc["restart_suffix"], table.loc["assay_fresh"]
+    assert restart["needless redos"].startswith("8.00") and restart["agent tokens"].startswith("500 [")
+    assert restart["stages redone after the index"].startswith("8.00") and assay["cleared"].startswith("6.00")
+    assert assay["needless redos"].startswith("1.00") and assay["stages redone after the index"].startswith("7.00")
 
 
 def notice_rows() -> pd.DataFrame:
@@ -203,6 +215,7 @@ def test_cell_facts_counts_walked_replayed_and_the_session_the_bounds_come_from(
     facts = tables.cell_facts([cell])
     assert len(facts) == 1
     fact = facts.iloc[0]
+    assert fact["replaced_after_index"] == 1 and fact["cleared_after_index"] == 1
     assert fact["policy"] == "assay_fresh" and fact["propagated"] == True  # noqa: E712
     assert fact["stages_in_session"] == 4 and fact["tool_calls_in_session"] == 8
     assert fact["stages_walked"] == 4 and fact["stages_replayed"] == 2 and fact["tool_calls_replayed"] == 7
@@ -214,18 +227,18 @@ def test_cell_facts_skips_errored_unapplied_cells_and_ignored_faults_are_not_pro
     assert tables.cell_facts([{"error": "x"}, cell_dict({}, {}, {}, applied=False)]).empty
 
 
-def test_complexity_table_sets_measured_means_beside_the_session_bounds():
+def test_complexity_table_sets_measured_means_beside_the_bounds_and_says_what_is_not_stored():
     prepared = frame([row(policy="assay_fresh", agent_llm_calls=6, judge_llm_calls=3, stages_redone=2, stages_cleared=1)])
     facts = pd.DataFrame([{
         "session_id": "s0", "cell_id": "c0", "policy": "assay_fresh", "propagated": True, "stages_in_session": 8,
         "tool_calls_in_session": 20, "stages_walked": 8, "stages_replayed": 5, "tool_calls_replayed": 12,
     }])
-    table = tables.complexity_table(prepared, facts)
-    result = table.loc["assay_fresh"]
+    result = tables.complexity_table(prepared, facts).loc["assay_fresh"]
     assert result["stages walked"] == 8.0 and result["bound G"] == 8.0
-    assert result["tool calls replayed"] == 12.0 and result["bound A"] == 20.0
-    assert result["snapshots held"] == 8.0 and result["redo LLM calls"] == 6.0 and result["judge calls"] == 3.0
-    assert result["stages redone + cleared"] == 3.0
+    assert result["tool calls replayed (lower bound)"] == 12.0 and result["bound A"] == 20.0
+    assert result["snapshots held"] == "not stored", "never filled in with the bound"
+    assert result["redo LLM calls"] == 6.0 and result["judge calls"] == 3.0 and result["stages redone + cleared"] == 3.0
+    assert "snapshots" in tables.COMPLEXITY_NOTE and "lower bound" in tables.COMPLEXITY_NOTE
 
 
 def test_break_even_inputs_compare_each_assay_policy_with_restart_suffix():
