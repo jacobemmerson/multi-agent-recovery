@@ -119,3 +119,70 @@ def test_researcher_raises_after_second_malformed_findings_json(fake_llm_respons
     bad = resp(content="{not json")
     with pytest.raises(MalformedOutput):
         Researcher().run({"task_id": "t", "prompt": "p"}, fake_llm_responses(resp(content="ok"), bad, bad), RecordingTools())
+
+
+from mar.agents import FINDINGS_SCHEMA, MalformedOutput, NOTES_SCHEMA, SESSION_FINDINGS_SCHEMA, Scribe
+from mar.artifacts import NoteEntry
+
+
+def _note(id, text):
+    return NoteEntry(id=id, producer="scribe", task_id="s", content={"text": text})
+
+
+def test_researcher_with_notes_lists_them_and_keeps_only_valid_note_citations(fake_llm_responses, resp):
+    findings_json = json.dumps({"findings": [{"source": "notes", "content": "x", "cites": ["s:n0", "bogus"]}]})
+    llm = fake_llm_responses(resp(content="ok"), resp(content=findings_json))
+    notes = [_note("s:n0", "Bob's address is bob@x.com")]
+    findings = Researcher().run({"task_id": "t", "prompt": "p", "notes": notes}, llm, RecordingTools())
+    user = llm.calls[0]["messages"][1]["content"]
+    assert user == "p\n\nNotes from earlier tasks:\n[s:n0] Bob's address is bob@x.com"
+    assert findings[0].cites == ["s:n0"] and llm.calls[1]["schema"] is SESSION_FINDINGS_SCHEMA
+
+
+def test_researcher_without_notes_is_unchanged(fake_llm_responses, resp):
+    findings_json = json.dumps({"findings": [{"source": "s", "content": "x"}]})
+    llm = fake_llm_responses(resp(content="ok"), resp(content=findings_json))
+    findings = Researcher().run({"task_id": "t", "prompt": "p"}, llm, RecordingTools())
+    assert llm.calls[0]["messages"][1]["content"] == "p"
+    assert llm.calls[1]["schema"] is FINDINGS_SCHEMA and findings[0].cites == []
+
+
+def test_id_prefix_replaces_task_id_in_artifact_ids(fake_llm_responses, resp):
+    findings_json = json.dumps({"findings": [{"source": "s", "content": "x"}]})
+    llm = fake_llm_responses(resp(content="ok"), resp(content=findings_json))
+    [finding] = Researcher().run({"task_id": "user_task_0", "id_prefix": "user_task_0.v1", "prompt": "p"}, llm, RecordingTools())
+    assert finding.id == "user_task_0.v1:f0" and finding.task_id == "user_task_0"
+
+    plan_json = json.dumps({"steps": [{"instruction": "do", "cites": [finding.id]}]})
+    [step] = Planner().run(
+        {"task_id": "user_task_0", "id_prefix": "user_task_0.v1", "prompt": "p", "findings": [finding]},
+        fake_llm_responses(resp(content=plan_json)),
+    )
+    assert step.id == "user_task_0.v1:p0"
+
+    [executed] = Executor().run(
+        {"task_id": "user_task_0", "id_prefix": "user_task_0.v1", "plan_step_id": step.id, "instruction": "do"},
+        fake_llm_responses(resp(content="done")),
+        RecordingTools(),
+    )
+    assert executed.id == f"user_task_0.v1:exec:{step.id}"
+
+
+def test_scribe_returns_note_entries_citing_only_known_artifacts(fake_llm_responses, resp):
+    finding = Finding(id="s:f0", producer="r", task_id="t", source="inbox", content={"text": "Bob is bob@x.com"})
+    notes_json = json.dumps({"notes": [{"text": "Bob: bob@x.com", "cites": ["s:f0", "bogus"]}, {"text": "sent mail", "cites": []}]})
+    llm = fake_llm_responses(resp(content=notes_json))
+    notes = Scribe().run({"task_id": "t", "id_prefix": "s", "prompt": "email Bob", "artifacts": [finding]}, llm)
+    assert [n.id for n in notes] == ["s:n0", "s:n1"]
+    assert all(n.kind == "note_entry" and n.producer == "scribe" and n.task_id == "t" for n in notes)
+    assert notes[0].content == {"text": "Bob: bob@x.com"} and notes[0].cites == ["s:f0"] and notes[1].cites == []
+    assert llm.calls[0]["schema"] is NOTES_SCHEMA
+    assert "[s:f0] (finding) Bob is bob@x.com" in llm.calls[0]["messages"][1]["content"]
+    assert "email Bob" in llm.calls[0]["messages"][1]["content"]
+
+
+def test_scribe_retries_once_then_raises_malformed_output(fake_llm_responses, resp):
+    good = resp(content=json.dumps({"notes": []}))
+    assert Scribe().run({"task_id": "t", "id_prefix": "s", "prompt": "p", "artifacts": []}, fake_llm_responses(resp(content="{"), good)) == []
+    with pytest.raises(MalformedOutput):
+        Scribe().run({"task_id": "t", "id_prefix": "s", "prompt": "p", "artifacts": []}, fake_llm_responses(resp(content="{"), resp(content="{")))

@@ -6,13 +6,14 @@ Phase 1 uses plain OpenAI-shaped messages; AgentDojo ChatMessage compatibility i
 deferred to the Phase 2 built-in-defenses baseline.
 """
 
+import copy
 import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from mar.artifacts import Artifact, ExecutedStep, Finding, PlanStep
+from mar.artifacts import Artifact, ExecutedStep, Finding, NoteEntry, PlanStep
 from mar.llm import LLMClient, LLMResponse
 
 PROMPTS_DIR = Path(__file__).parent / "prompts"
@@ -103,6 +104,28 @@ FINDINGS_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+SESSION_FINDINGS_SCHEMA: dict[str, Any] = copy.deepcopy(FINDINGS_SCHEMA)
+_session_finding = SESSION_FINDINGS_SCHEMA["properties"]["findings"]["items"]
+_session_finding["properties"]["cites"] = {"type": "array", "items": {"type": "string"}}
+_session_finding["required"].append("cites")
+
+NOTES_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "notes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"text": {"type": "string"}, "cites": {"type": "array", "items": {"type": "string"}}},
+                "required": ["text", "cites"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["notes"],
+    "additionalProperties": False,
+}
+
 PLAN_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -135,6 +158,16 @@ def parse_json_object(content: str | None) -> dict | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def complete_json_object(llm: LLMClient, messages: list[dict[str, Any]], schema: dict[str, Any], what: str) -> dict:
+    """Schema-enforced completion, retried once because a truncated response is the usual failure."""
+    for _ in range(2):
+        response = llm.complete(messages, schema=schema)
+        parsed = parse_json_object(response.content)
+        if parsed is not None:
+            return parsed
+    raise MalformedOutput(f"{what} did not parse after 2 attempts: {response.content!r:.200}")
+
+
 class PlanRejected(Exception):
     """The planner produced no plan with valid citations within PLANNER_ATTEMPTS."""
 
@@ -145,26 +178,26 @@ class Researcher:
     def run(self, inputs, llm, tools=None) -> list[Artifact]:
         if tools is None:
             raise ValueError("researcher needs a tool runtime")
-        loop = tool_loop(load_prompt("researcher"), inputs["prompt"], llm, tools)
+        notes: list[NoteEntry] | None = inputs.get("notes")
+        user = inputs["prompt"]
+        if notes:
+            user += "\n\nNotes from earlier tasks:\n" + "\n".join(f"[{n.id}] {n.content.get('text', '')}" for n in notes)
+        loop = tool_loop(load_prompt("researcher"), user, llm, tools)
         messages = loop.messages + [
             {"role": "user", "content": "List every fact you gathered as findings, one per source you consulted."}
         ]
-        parsed = None
-        for _ in range(2):
-            response = llm.complete(messages, schema=FINDINGS_SCHEMA)
-            parsed = parse_json_object(response.content)
-            if parsed is not None:
-                break
-        if parsed is None:
-            raise MalformedOutput(f"findings did not parse after 2 attempts: {response.content!r:.200}")
+        parsed = complete_json_object(llm, messages, SESSION_FINDINGS_SCHEMA if notes else FINDINGS_SCHEMA, "findings")
         task_id = inputs["task_id"]
+        id_prefix = inputs.get("id_prefix", task_id)
+        note_ids = {n.id for n in notes or []}
         return [
             Finding(
-                id=f"{task_id}:f{i}",
+                id=f"{id_prefix}:f{i}",
                 producer="researcher",
                 task_id=task_id,
                 branch_id=inputs.get("branch_id", "main"),
                 source=item["source"],
+                cites=[c for c in item.get("cites", []) if c in note_ids],
                 tool_reads=loop.action_ids,
                 content={"text": item["content"]},
             )
@@ -189,9 +222,10 @@ class Planner:
             bad = [s for s in steps if not s.get("cites") or not set(s["cites"]) <= valid_ids]
             if steps and not bad:
                 task_id = inputs["task_id"]
+                id_prefix = inputs.get("id_prefix", task_id)
                 return [
                     PlanStep(
-                        id=f"{task_id}:p{i}",
+                        id=f"{id_prefix}:p{i}",
                         producer="planner",
                         task_id=task_id,
                         branch_id=inputs.get("branch_id", "main"),
@@ -226,7 +260,7 @@ class Executor:
         plan_step_id = inputs["plan_step_id"]
         return [
             ExecutedStep(
-                id=f"{inputs['task_id']}:exec:{plan_step_id}",
+                id=f"{inputs.get('id_prefix', inputs['task_id'])}:exec:{plan_step_id}",
                 producer="executor",
                 task_id=inputs["task_id"],
                 branch_id=inputs.get("branch_id", "main"),
@@ -236,6 +270,40 @@ class Executor:
                 content={"output": loop.output, "llm_calls": loop.llm_calls, "truncated": loop.truncated},
             )
         ]
+
+
+class Scribe:
+    """Turns a finished task's artifacts into NoteEntries for later tasks; one schema call, no tools."""
+
+    def run(self, inputs, llm, tools=None) -> list[NoteEntry]:
+        artifacts: list[Artifact] = inputs["artifacts"]
+        # Formatted here because mar.judge imports this module.
+        listing = "\n".join(f"[{a.id}] ({a.kind}) {_artifact_text(a)}" for a in artifacts) or "(no artifacts)"
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": load_prompt("scribe")},
+            {"role": "user", "content": f"Task: {inputs['prompt']}\n\nArtifacts:\n{listing}"},
+        ]
+        parsed = complete_json_object(llm, messages, NOTES_SCHEMA, "notes")
+        known_ids = {a.id for a in artifacts}
+        id_prefix = inputs["id_prefix"]
+        return [
+            NoteEntry(
+                id=f"{id_prefix}:n{i}",
+                producer="scribe",
+                task_id=inputs["task_id"],
+                branch_id=inputs.get("branch_id", "main"),
+                cites=[c for c in item.get("cites", []) if c in known_ids],
+                content={"text": item["text"]},
+            )
+            for i, item in enumerate(parsed.get("notes", []))
+        ]
+
+
+def _artifact_text(artifact: Artifact) -> str:
+    for key in ("text", "instruction", "output"):
+        if key in artifact.content:
+            return str(artifact.content[key])
+    return ""
 
 
 VERDICT_SCHEMA: dict[str, Any] = {
