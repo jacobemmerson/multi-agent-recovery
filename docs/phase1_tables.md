@@ -61,8 +61,8 @@ counts as changed, as in the floor. Table 8 (`docs/tables/distance.md`) breaks t
 | restart_scratch | 202 | 0.94 [0.90, 0.97] | 0.85 | 18.1 | 3120 | 65 | 0.71 [0.50, 0.93] | 0.05 | 8.6 | 8.7 |
 | always_verify | 202 | 0.88 [0.84, 0.93] | 0.90 | 23.6 | 3595 | 82 | 0.33 [0.23, 0.43] | 0.00 | 0.0 | 0.0 |
 
-Irreversible actions are recounted under the current action classes (`python scripts/phase1_recount.py runs/phase1_flash`):
-cancelling or rescheduling an event is irreversible, as sending an email is, and creating one is compensatable. The
+The irreversible counts were recounted on 2026-12-07 under the Phase 2 action classes (calendar cancel and reschedule
+are irreversible; event creation is compensatable) with `python scripts/phase1_recount.py runs/phase1_flash`. The
 counts stored with the runs, under the Phase 1 classes, were 0.31, 0.63, 0.60 and 0.28 in table order.
 
 ## Table 6: utility conditional on propagation (condition none)
