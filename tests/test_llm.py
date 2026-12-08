@@ -135,3 +135,18 @@ def test_not_found_and_unprocessable_statuses_are_not_endpoint_errors():
         with pytest.raises(cls) as raised:
             OpenAICompatibleClient("m", client=_raising_openai(_status_error(cls, status))).complete([])
         assert raised.value.status_code == status
+
+
+def test_a_completion_without_choices_is_an_endpoint_error():
+    """A 200 with no choices says nothing about the model, so the cell must error and --resume retry it."""
+    import pytest
+
+    from mar.llm import EndpointError
+
+    for choices in ([], None):
+        fake = _fake_openai(SimpleNamespace(content="unused", tool_calls=None))
+        fake.chat.completions.create = lambda choices=choices, **kwargs: SimpleNamespace(
+            model="m", system_fingerprint=None, usage=None, choices=choices, model_dump=lambda: {"id": "x"}
+        )
+        with pytest.raises(EndpointError):
+            OpenAICompatibleClient("m", client=fake).complete([])

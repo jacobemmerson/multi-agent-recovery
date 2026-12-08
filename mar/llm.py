@@ -91,6 +91,8 @@ class OpenAICompatibleClient:
                 "json_schema": {"name": "response", "strict": True, "schema": schema},
             }
         response = self._create(kwargs)
+        if not response.choices:
+            raise EndpointError(f"completion from {response.model} has no choices")
         message = response.choices[0].message
         return LLMResponse(
             content=message.content,
