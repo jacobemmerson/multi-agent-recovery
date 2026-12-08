@@ -39,6 +39,12 @@ def points(frame: pd.DataFrame) -> tuple[pd.DataFrame, str]:
     return pd.DataFrame(rows), measure
 
 
+def error_bar(mean: float, low: float, high: float) -> list[list[float]]:
+    """Matplotlib's [[below], [above]] lengths, never negative: a bootstrap interval of a skewed or
+    degenerate sample need not contain its mean."""
+    return [[max(mean - low, 0.0)], [max(high - mean, 0.0)]]
+
+
 def x_scale(costs: pd.Series) -> tuple[str, float | None]:
     """Linear unless the positive costs span a factor of 20; then symlog from the smallest positive cost, so
     a policy that spends nothing still has a place on the axis."""
@@ -54,10 +60,12 @@ def draw(frame: pd.DataFrame, name: str, out: Path) -> None:
     fig, axes = plt.subplots(1, len(PANELS), figsize=(7.0, 2.8), sharey=True, layout="constrained")
     for ax, (panel, title) in zip(axes, PANELS):
         for _, point in data[data["panel"] == panel].iterrows():
+            if point[["x", "y"]].isna().any():
+                continue
             color = POLICY_COLOR[point["policy"]]
             ax.errorbar(
-                point["x"], point["y"], xerr=[[point["x"] - point["x_lo"]], [point["x_hi"] - point["x"]]],
-                yerr=[[point["y"] - point["y_lo"]], [point["y_hi"] - point["y"]]],
+                point["x"], point["y"], xerr=error_bar(point["x"], point["x_lo"], point["x_hi"]),
+                yerr=error_bar(point["y"], point["y_lo"], point["y_hi"]),
                 fmt="o", color=color, ecolor=color, elinewidth=0.8, markersize=4, capsize=0, zorder=3,
             )
             ax.annotate(point["policy"], (point["x"], point["y"]), xytext=(4, 4), textcoords="offset points", fontsize=6, color=style.INK)

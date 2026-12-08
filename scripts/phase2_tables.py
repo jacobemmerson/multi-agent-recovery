@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from mar.cells import aggregate_cells
-from mar.metrics import paired_difference, session_bootstrap
+from mar.metrics import NothingToPair, PolicyAbsent, paired_difference, session_bootstrap
 from mar.recovery import SESSION_POLICIES
 from scripts.latex_tables import render
 
@@ -43,6 +43,20 @@ NOTICE_ARMS = ("plain", "shown", "notice", "notice_shown")
 NOTICE_CONTRASTS = (("notice", "plain"), ("notice_shown", "shown"))
 
 
+REQUIRED_COLUMNS = (
+    "session_id", "cell_id", "fault_id", "reveal_after", "policy", "failed", "error", "recovery_wall_seconds",
+    "stages_redone", "stages_cleared", "effects_stranded", "effects_compensated", "effects_reversed",
+    "agent_llm_calls", "judge_llm_calls", "agent_prompt_tokens", "agent_completion_tokens",
+    "judge_prompt_tokens", "judge_completion_tokens", "continuation_prompt_tokens", "continuation_completion_tokens",
+    *OUTCOMES,
+)
+POLICY_NOTE = (
+    "Stages redone, stages cleared and the effect counts include the partial values of failed recoveries, which "
+    "still cost what they cost; the outcome columns (correctness, escapes, needless redos, marker survival) "
+    "exclude them."
+)
+
+
 def prepare(frame: pd.DataFrame) -> pd.DataFrame:
     """Token sums, a boolean `failed` that also covers a policy that raised, and null outcomes for failed rows.
 
@@ -50,6 +64,9 @@ def prepare(frame: pd.DataFrame) -> pd.DataFrame:
     it cost stays. `marker_survival` is the marker flag for adversarial faults only: an accidental fault's
     marker says nothing about contamination.
     """
+    missing = [column for column in REQUIRED_COLUMNS if column not in frame.columns]
+    if missing:
+        raise ValueError(f"the cell rows lack expected columns: {missing}")
     frame = frame.copy()
     frame["failed"] = frame["failed"].astype("boolean").fillna(False).astype(bool) | frame["error"].notna()
     for column in OUTCOMES:
@@ -72,10 +89,11 @@ def mean_interval(frame: pd.DataFrame, value: str) -> tuple[float, float, float]
 
 
 def paired_or_nan(frame: pd.DataFrame, value: str, policy_a: str, policy_b: str) -> tuple[float, float, float]:
-    """`paired_difference`, or NaNs when a policy is absent or has no value to pair."""
+    """`paired_difference`, or NaNs when a policy is absent or has no value to pair. Anything else, such as
+    a duplicated (session, cell, policy), is a defect in the data and propagates."""
     try:
         return paired_difference(frame, value, policy_a, policy_b)
-    except ValueError:
+    except (PolicyAbsent, NothingToPair):
         return (math.nan, math.nan, math.nan)
 
 
@@ -124,6 +142,11 @@ def format_policy_table(summary: pd.DataFrame) -> pd.DataFrame:
     formatted = format_columns(summary, {name: column for name, column in POLICY_COLUMNS})
     paired = format_columns(summary, {f"{NAME_OF[column]} vs {BASELINE}": f"{column}_vs_{BASELINE}" for column in PAIRED_METRICS})
     return pd.concat([summary[["cells", "failed"]].astype(int), formatted, paired], axis=1)
+
+
+def unlabelled_cells(frame: pd.DataFrame) -> int:
+    """Cells with no label information (no policy produced a report), which fall in neither propagation split."""
+    return len(frame[frame["propagated"].isna()][["session_id", "cell_id"]].drop_duplicates())
 
 
 def by_propagation(frame: pd.DataFrame) -> dict[str, pd.DataFrame]:
@@ -392,10 +415,11 @@ def write_grid_tables(grid: Grid, out: Path) -> None:
     name = grid.name
     propagation = by_propagation(grid.frame)
     write_table(out, f"policy_{name}", f"Recovery policies on {name}. Mean with a 95% session-bootstrap interval.", grid.header,
-                {"": format_policy_table(policy_summary(grid.frame))}, latex=False)
+                {"": format_policy_table(policy_summary(grid.frame))}, latex=False, note=POLICY_NOTE)
+    split_header = f"{grid.header} {unlabelled_cells(grid.frame)} cells had no label information and were left out."
     for title, summary in propagation.items():
-        write_table(out, f"policy_{title}_{name}", f"Recovery policies on {name}, faults that {title}.", grid.header,
-                    {"": format_policy_table(summary)}, latex=False)
+        write_table(out, f"policy_{title}_{name}", f"Recovery policies on {name}, faults that {title}.", split_header,
+                    {"": format_policy_table(summary)}, latex=False, note=POLICY_NOTE)
     write_table(out, f"by_fault_{name}", f"Policies by fault on {name}.", grid.header, {"": by_fault(grid.frame)})
     write_table(out, f"false_alarm_{name}", f"False alarms on {name}: the cost of acting on a clean artifact.", grid.header,
                 {"": false_alarm_table(grid.frame, grid.facts)})

@@ -42,3 +42,15 @@ def test_figure_is_written_as_pdf_and_png(tmp_path):
     figure.draw(propagated_frame(), "grid", tmp_path)
     for suffix in ("png", "pdf"):
         assert (tmp_path / f"cost_vs_escapes_grid.{suffix}").stat().st_size > 0
+
+
+def test_error_bars_never_have_a_negative_length():
+    assert figure.error_bar(1.0, 1.0000001, 0.9) == [[0.0], [0.0]]
+    assert figure.error_bar(2.0, 1.0, 4.0) == [[1.0], [2.0]]
+
+
+def test_a_policy_with_no_value_is_left_out_of_the_drawing_without_failing(tmp_path):
+    data = propagated_frame()
+    data.loc[data["policy"] == "restart_suffix", ["escapes", "escapes_net"]] = float("nan")
+    figure.draw(data, "gap", tmp_path)
+    assert (tmp_path / "cost_vs_escapes_gap.png").stat().st_size > 0

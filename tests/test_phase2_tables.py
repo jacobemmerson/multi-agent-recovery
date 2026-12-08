@@ -268,3 +268,43 @@ def test_break_even_without_restart_suffix_is_empty():
 def test_markdown_renders_a_header_separator_and_rows():
     text = tables.markdown(pd.DataFrame({"a": ["1"], "b": ["x"]}, index=pd.Index(["r"], name="policy")))
     assert text.splitlines() == ["| policy | a | b |", "|---|---|---|", "| r | 1 | x |"]
+
+
+def test_pairing_failures_have_their_own_types_and_a_duplicate_is_not_one_of_them():
+    from mar.metrics import NothingToPair, PolicyAbsent, paired_difference
+
+    data = frame([row(policy="none"), row(policy="restart_suffix", escapes_net=None)])
+    with pytest.raises(PolicyAbsent):
+        paired_difference(data, "escapes_net", "assay_fresh", "none")
+    with pytest.raises(NothingToPair):
+        paired_difference(data, "escapes_net", "none", "restart_suffix")
+    duplicated = frame([row(policy="none"), row(policy="none"), row(policy="restart_suffix")])
+    with pytest.raises(ValueError, match="more than one row") as raised:
+        paired_difference(duplicated, "escapes", "none", "restart_suffix")
+    assert not isinstance(raised.value, (PolicyAbsent, NothingToPair))
+
+
+def test_a_duplicate_row_is_an_error_in_the_tables_not_a_blank():
+    duplicated = frame([row(policy="none"), row(policy="none"), row(policy="restart_suffix")])
+    with pytest.raises(ValueError, match="more than one row"):
+        tables.policy_summary(duplicated)
+
+
+def test_a_missing_expected_column_is_named_in_the_error():
+    with pytest.raises(ValueError, match="agent_prompt_tokens"):
+        tables.prepare(pd.DataFrame([row()]).drop(columns=["agent_prompt_tokens"]))
+
+
+def test_unlabelled_cells_are_counted_once_per_cell():
+    data = frame([row("s0", "a", "none"), row("s0", "a", "restart_suffix"), row("s0", "b", "none")])
+    data["propagated"] = [True, True, None]
+    assert tables.unlabelled_cells(data) == 1
+
+
+def test_policy_header_says_failed_recoveries_keep_their_counts():
+    assert "failed recoveries" in tables.POLICY_NOTE and "outcome" in tables.POLICY_NOTE
+
+
+def test_a_table_that_shows_no_paired_differences_computes_none():
+    summary = tables.policy_summary(frame([row(policy="none")]), paired=())
+    assert not [column for column in summary.columns if "_vs_" in column]

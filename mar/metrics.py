@@ -338,10 +338,18 @@ BOOTSTRAP_RESAMPLES = 2000
 BOOTSTRAP_SEED = 0
 
 
+class NothingToPair(ValueError):
+    """Every value is null or the frame is empty, so there is nothing to bootstrap or pair."""
+
+
+class PolicyAbsent(ValueError):
+    """A policy named in a paired difference has no rows in the frame."""
+
+
 def _resampled_means(values: np.ndarray, groups: np.ndarray, n: int, seed: int) -> np.ndarray:
     """Pooled means of `values` over n bootstrap draws of whole groups; a drawn group's rows all enter together."""
     if len(values) == 0:
-        raise ValueError("no rows to bootstrap: every value is null or the frame is empty")
+        raise NothingToPair("no rows to bootstrap: every value is null or the frame is empty")
     names = np.unique(groups)
     sums = np.array([values[groups == name].sum() for name in names])
     counts = np.array([(groups == name).sum() for name in names])
@@ -370,7 +378,7 @@ def paired_difference(frame: pd.DataFrame, value: str, policy_a: str, policy_b: 
     """
     for policy in (policy_a, policy_b):
         if policy not in set(frame["policy"]):
-            raise ValueError(f"policy {policy!r} is absent from the frame")
+            raise PolicyAbsent(f"policy {policy!r} is absent from the frame")
     cell = ["session_id", "cell_id"]
     if frame.duplicated(cell + ["policy"]).any():
         raise ValueError("more than one row for a (session_id, cell_id, policy)")

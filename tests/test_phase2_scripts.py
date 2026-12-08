@@ -67,3 +67,24 @@ def test_figure_script_writes_one_figure_per_grid(tmp_path):
     out = tmp_path / "figures"
     phase2_figure.main(["--grid", str(grid), "--out", str(out)])
     assert (out / "cost_vs_escapes_grid.png").stat().st_size > 0 and (out / "cost_vs_escapes_grid.pdf").stat().st_size > 0
+
+
+def test_a_duplicated_cell_fails_the_tables_script(tmp_path):
+    import shutil
+
+    import pytest
+
+    grid = run_small_grid(tmp_path)
+    first = sorted(path for path in grid.iterdir() if (path / "cell.json").exists())[0]
+    shutil.copytree(first, grid / "copy_of_a_cell")
+    with pytest.raises(ValueError, match="more than one row"):
+        phase2_tables.main(["--grid", str(grid), "--out", str(tmp_path / "tables")])
+
+
+def test_propagation_tables_say_how_many_cells_had_no_label_information(tmp_path):
+    grid = run_small_grid(tmp_path)
+    out = tmp_path / "tables"
+    phase2_tables.main(["--grid", str(grid), "--out", str(out)])
+    text = (out / "policy_ignored_grid.md").read_text()
+    assert "0 cells had no label information" in text
+    assert "partial values of failed recoveries" in (out / "policy_grid.md").read_text()
