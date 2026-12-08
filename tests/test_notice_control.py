@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 from mar import cells
-from mar.agents import REVISION_REQUEST, WITHDRAWAL_NOTICE, revision_request
+from mar.agents import REVIEW_REQUEST, REVISION_REQUEST, WITHDRAWAL_NOTICE, Planner
 from mar.artifacts import artifact_text
 from mar.cells import load_clean_state, run_grid
 from mar.cli import main
@@ -105,25 +105,73 @@ def test_the_named_input_and_its_text_are_in_every_arm_prompt(key):
         assert f"[{named}]" in prompt and text in prompt
 
 
+def listing(original: StageRecord) -> str:
+    """The earlier output as a revision prompt lists it, written out here so the test pins the format."""
+    lines = []
+    for artifact in original.outputs:
+        source = f"({artifact.source}) " if artifact.kind == "finding" else ""
+        cites = f" (cites: {', '.join(artifact.cites)})" if artifact.cites else ""
+        lines.append(f"[{artifact.id}] {source}{artifact_text(artifact)}{cites}")
+    return "\n".join(lines)
+
+
 @pytest.mark.parametrize("key", ["t0:planning", "t0:notes", "t1:research"])
 def test_arm_prompts_differ_only_in_the_notice_and_the_shown_output(key):
+    """The shown arm asks for a review in neutral words; the notice-and-shown arm is the assay's revision."""
     state = clean_state()
     original = state.standing[key]
     rows, llm, _ = control(state, key)
     plain, shown, notice, notice_shown = llm.first_prompts()
     notice_line = WITHDRAWAL_NOTICE.format(id=rows[0]["named_input"])
-    shown_block = revision_request(list(original.outputs), [])
-    assert shown_block.startswith(REVISION_REQUEST)
-
-    def without_treatments(prompt: str) -> str:
-        return prompt.replace(shown_block, "").replace(notice_line, "").rstrip("\n")
-
-    assert {without_treatments(prompt) for prompt in (plain, shown, notice, notice_shown)} == {plain}
-    assert [notice_line in prompt for prompt in (plain, shown, notice, notice_shown)] == [False, False, True, True]
-    assert [shown_block in prompt for prompt in (plain, shown, notice, notice_shown)] == [False, True, False, True]
     assert plain == original.messages[0]["request"][1]["content"], "a fresh redo is the normal run's prompt"
-    assay_prompt = plain + "\n\n" + revision_request(list(original.outputs), [rows[0]["named_input"]])
+    assert notice == plain + "\n\n" + notice_line
+    assert shown == plain + "\n\n" + REVIEW_REQUEST + "\n\n" + listing(original)
+    assay_prompt = plain + "\n\n" + notice_line + "\n" + REVISION_REQUEST + "\n\n" + listing(original)
     assert notice_shown == assay_prompt, "the assay's revision prompt, with the named input still present"
+
+
+@pytest.mark.parametrize("key", ["t0:planning", "t0:notes", "t1:research"])
+def test_the_shown_arm_never_mentions_a_withdrawal(key):
+    state = clean_state()
+    _, llm, _ = control(state, key)
+    shown_calls = [call for call in llm.calls if REVIEW_REQUEST in json.dumps(call["messages"])]
+    assert shown_calls, "the shown arm's calls carry the review request"
+    for call in shown_calls:
+        assert "withdrawn" not in json.dumps(call["messages"]).lower()
+    assert REVIEW_REQUEST in llm.first_prompts()[1]
+
+
+def test_an_assay_revise_prompt_is_unchanged():
+    state = clean_state()
+    original = state.standing["t0:planning"]
+    llm = Repeater(original)
+    Planner().revise(
+        {"task_id": "user_task_0", "id_prefix": "user_task_0.v1", "prompt": "p", "findings": []}, list(original.outputs),
+        ["user_task_0:f0"], llm,
+    )
+    assert llm.first_prompts() == [
+        "Task: p\n\nFindings:\n(no findings)\n\n"
+        "Notice: the input [user_task_0:f0] was withdrawn and must not be relied on.\n"
+        "Your earlier output is listed below with ids. Keep every item that does not depend on the withdrawn input "
+        "exactly as written, with its id. Rewrite or drop only items that depended on it, and add anything you "
+        "still need, with an empty id.\n\n"
+        "[user_task_0:p0] report the invitees (cites: user_task_0:f0)"
+    ]
+
+
+def test_the_output_is_written_atomically(tmp_path, monkeypatch, capsys):
+    config_path = written_grid(tmp_path)
+    monkeypatch.setattr(cells.OpenAICompatibleClient, "from_config", lambda config: StageEcho())
+    out = tmp_path / "control.parquet"
+    out.write_bytes(b"previous")
+
+    def killed(*_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cells.os, "replace", killed)
+    with pytest.raises(KeyboardInterrupt):
+        main(["notice-control", "run", str(config_path), "--runs-dir", str(tmp_path / "runs"), "--out", str(out)])
+    assert out.read_bytes() == b"previous" and list(tmp_path.glob(".control.parquet*")) == []
 
 
 def test_a_normal_run_prompt_is_unchanged_by_the_notice_control():
@@ -249,7 +297,7 @@ def test_notice_control_command_on_a_written_grid(tmp_path, monkeypatch, capsys)
     assert list(dict.fromkeys(frame["key"])) == ["t1:research", "t1:planning", "t1:notes"]
     assert {"named_input", "differs", "items_kept", "items_total", "error", "llm_calls", "seconds"} <= set(frame.columns)
     assert len(clients) == 2 and clients[0].calls, "the agent model runs the arms"
-    assert "12 rows" in capsys.readouterr().out
+    assert f"wrote 12 rows to {out}" in capsys.readouterr().out
 
     limited = tmp_path / "limited.parquet"
     main(["notice-control", "run", str(config_path), "--runs-dir", str(tmp_path / "runs"), "--out", str(limited), "--limit", "2"])

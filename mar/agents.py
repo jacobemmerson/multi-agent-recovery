@@ -187,6 +187,12 @@ REVISION_REQUEST = (
     "withdrawn input exactly as written, with its id. Rewrite or drop only items that depended on it, "
     "and add anything you still need, with an empty id."
 )
+# The same request with no withdrawal to refer to: the notice control's arm that is shown its earlier
+# output but told of no withdrawal.
+REVIEW_REQUEST = (
+    "Your earlier output is listed below with ids. Keep every item you still stand by exactly as written, "
+    "with its id. Rewrite or drop only items you now judge wrong, and add anything you still need, with an empty id."
+)
 REVISED_FINDINGS_REQUEST = "List your findings now as asked above: kept items with their ids, every other item with an empty id."
 
 
@@ -194,10 +200,12 @@ def revision_request(original: list[Artifact] | None, withdrawn_ids: Sequence[st
     """Names the withdrawn inputs by id only; their text and any correct value stay out of the prompt.
 
     With no `original`, only the notices: the notice control's arm that is told of a withdrawal but not
-    shown its earlier output.
+    shown its earlier output. With nothing withdrawn, the request asks for a review without mentioning a
+    withdrawal (the notice control's shown arm); the assay always names at least one withdrawn input.
     """
     notices = [WITHDRAWAL_NOTICE.format(id=withdrawn_id) for withdrawn_id in withdrawn_ids]
-    shown = [] if original is None else [REVISION_REQUEST, "", *map(_revision_line, original)]
+    request = REVISION_REQUEST if withdrawn_ids else REVIEW_REQUEST
+    shown = [] if original is None else [request, "", *map(_revision_line, original)]
     return "\n".join(notices + shown)
 
 

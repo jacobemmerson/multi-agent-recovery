@@ -12,6 +12,7 @@ import json
 import os
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -109,17 +110,23 @@ def spread_across_faults(cells: list[Cell]) -> list[Cell]:
     return [cell for round_ in rounds for cell in round_ if cell is not None]
 
 
-def write_json_atomic(path: Path, data: Any) -> None:
-    """Write beside `path`, then rename over it, so a killed run never leaves `path` half-written."""
+def write_atomic(path: Path, write: Callable[[Path], None]) -> None:
+    """`write` a file beside `path`, then rename it over `path`, so a killed run never leaves `path`
+    half-written."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    handle = tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False)
+    handle = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False)
+    handle.close()
+    temporary = Path(handle.name)
     try:
-        with handle:
-            json.dump(data, handle, indent=1, default=str)
-        os.replace(handle.name, path)
+        write(temporary)
+        os.replace(temporary, path)
     except BaseException:
-        Path(handle.name).unlink(missing_ok=True)
+        temporary.unlink(missing_ok=True)
         raise
+
+
+def write_json_atomic(path: Path, data: Any) -> None:
+    write_atomic(path, lambda temporary: temporary.write_text(json.dumps(data, indent=1, default=str)))
 
 
 def _records(records: list[StageRecord]) -> list[dict]:
@@ -566,7 +573,6 @@ def run_notice_control(
 
     rows = [row for session_rows in run_jobs(list(kinds_by_session), run_one, workers) for row in session_rows]
     frame = pd.DataFrame(rows)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    frame.to_parquet(out, index=False)
-    print(f"{len(frame)} rows to {out}", flush=True)
+    write_atomic(out, lambda temporary: frame.to_parquet(temporary, index=False))
+    print(f"wrote {len(frame)} rows to {out}", flush=True)
     return frame
