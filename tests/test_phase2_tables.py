@@ -136,7 +136,7 @@ def test_false_alarm_table_counts_replaced_stages_from_decisions_whatever_the_la
     rows = [
         row(policy="restart_suffix", fault_id="false_alarm", stages_redone=9, needless_redos=0, agent_prompt_tokens=500),
         row(cell="c1", policy="restart_suffix", stages_redone=2, agent_prompt_tokens=50),
-        row(policy="assay_fresh", fault_id="false_alarm", stages_redone=2, stages_cleared=6, needless_redos=0),
+        row(policy="assay_fresh", fault_id="false_alarm", stages_redone=2, stages_cleared=5, needless_redos=0),
     ]
     facts = false_alarm_facts({
         ("c0", "restart_suffix"): {"replaced_after_index": 8, "cleared_after_index": 0},
@@ -146,7 +146,7 @@ def test_false_alarm_table_counts_replaced_stages_from_decisions_whatever_the_la
     table = tables.false_alarm_table(frame(rows), facts)
     restart, assay = table.loc["restart_suffix"], table.loc["assay_fresh"]
     assert restart["needless redos"].startswith("8.00") and restart["agent tokens"].startswith("500 [")
-    assert restart["stages redone after the index"].startswith("8.00") and assay["cleared"].startswith("6.00")
+    assert restart["stages redone after the index"].startswith("8.00") and assay["cleared"].startswith("6.00"), "from the decisions, not the metric"
     assert assay["needless redos"].startswith("1.00") and assay["stages redone after the index"].startswith("7.00")
 
 

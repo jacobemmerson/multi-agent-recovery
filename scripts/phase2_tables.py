@@ -179,9 +179,10 @@ def false_alarm_table(frame: pd.DataFrame, facts: pd.DataFrame) -> pd.DataFrame:
     if alarms.empty:
         return pd.DataFrame()
     alarms["needless_replaced"] = alarms["replaced_after_index"].where(~alarms["failed"])
+    alarms["cleared_decided"] = alarms["cleared_after_index"].where(~alarms["failed"])
     alarms["redone_after_index"] = (alarms["replaced_after_index"] + alarms["cleared_after_index"]).where(~alarms["failed"])
     columns = {
-        "stages redone after the index": "redone_after_index", "cleared": "stages_cleared", "needless redos": "needless_replaced",
+        "stages redone after the index": "redone_after_index", "cleared": "cleared_decided", "needless redos": "needless_replaced",
         "agent tokens": "agent_tokens", "correctness": "recovered_correctness",
     }
     rows = {
