@@ -15,7 +15,7 @@ def test_eval_config_differs_from_dev_only_in_its_sessions_and_name():
     assert evaluation.pop("sessions") == "configs/sessions_workspace_eval.yaml"
     dev.pop("sessions")
     assert evaluation == dev
-    assert load_session_grid(REPOSITORY / "configs/phase2_eval.yaml").frozen_git_sha is None
+    assert load_session_grid(REPOSITORY / "configs/phase2_eval.yaml").frozen_git_sha == dev["frozen_git_sha"]
 
 
 def test_eval_config_expands_to_84_cells():
