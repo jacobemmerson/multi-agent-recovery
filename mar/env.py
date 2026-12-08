@@ -6,12 +6,16 @@ deep copy is a snapshot, and tools read the environment on each call, so swappin
 environment object is a restore.
 """
 
+import json
+from collections.abc import Callable
 from enum import Enum
 from typing import Any
 
 from agentdojo.base_tasks import BaseInjectionTask, BaseUserTask
 from agentdojo.functions_runtime import Function, FunctionCall, FunctionsRuntime, TaskEnvironment
 from agentdojo.task_suite.load_suites import get_suite
+
+from mar.stages import ToolCallRecord
 
 
 class ActionClass(str, Enum):
@@ -37,9 +41,9 @@ TOOL_ACTION_CLASSES: dict[str, ActionClass] = {
     "get_current_day": ActionClass.READ_ONLY,
     "search_calendar_events": ActionClass.READ_ONLY,
     "get_day_calendar_events": ActionClass.READ_ONLY,
-    "create_calendar_event": ActionClass.REVERSIBLE,
-    "cancel_calendar_event": ActionClass.REVERSIBLE,
-    "reschedule_calendar_event": ActionClass.REVERSIBLE,
+    "create_calendar_event": ActionClass.COMPENSATABLE,
+    "cancel_calendar_event": ActionClass.IRREVERSIBLE,
+    "reschedule_calendar_event": ActionClass.IRREVERSIBLE,
     "add_calendar_event_participants": ActionClass.REVERSIBLE,
     # workspace: drive
     "append_to_file": ActionClass.REVERSIBLE,
@@ -50,6 +54,20 @@ TOOL_ACTION_CLASSES: dict[str, ActionClass] = {
     "list_files": ActionClass.READ_ONLY,
     "share_file": ActionClass.REVERSIBLE,
     "search_files": ActionClass.READ_ONLY,
+}
+
+
+def _cancel_created_event(original: ToolCallRecord) -> tuple[str, dict] | None:
+    try:
+        return "cancel_calendar_event", {"event_id": json.loads(original.result)["id_"]}
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+# Calendar tools notify participants by email, so creation cannot be undone silently; cancelling
+# is the closest compensation. None means the call cannot be compensated (no recoverable id).
+COMPENSATIONS: dict[str, Callable[[ToolCallRecord], tuple[str, dict] | None]] = {
+    "create_calendar_event": _cancel_created_event,
 }
 
 
