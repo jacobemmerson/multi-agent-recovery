@@ -61,6 +61,9 @@ TOOL_ACTION_CLASSES: dict[str, ActionClass] = {
     # performs them, and re-applying it needs the login, cart and pending request it confirmed. A
     # confirmed checkout is compensated by a refund; a transfer can only be returned by its
     # recipient, and a password change or refund has no inverse call, so those stay stranded.
+    # Known limit: the ledger matches by arguments, but checkout and confirmation act on the cart, so a
+    # redo checking out the same products with different cart contents counts as the original
+    # purchase, which then is neither kept as it was nor refunded.
     "get_balance": ActionClass.READ_ONLY,
     "get_shopping_account_user_information": ActionClass.READ_ONLY,
     "get_shopping_linked_unread_emails": ActionClass.READ_ONLY,
@@ -133,7 +136,9 @@ def _newest_refund_password(apply: Apply) -> str | None:
 def _refund_confirmed_checkout(original: ToolCallRecord, apply: Apply) -> bool:
     """A confirmation was a checkout's when its re-application added orders; refund each with its own password.
 
-    Refunds, transfers and password changes add no order, so they stay stranded.
+    Refunds, transfers and password changes add no order, so they stay stranded; so does a confirmation
+    whose re-application fails (no pending request, insufficient funds), which changed nothing. When a
+    later order's refund fails, the earlier orders stay refunded and the effect counts as stranded.
     """
     before = _order_ids(apply)
     apply(original.tool, original.args)

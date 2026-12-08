@@ -137,7 +137,9 @@ class Session:
 
         The tool's random draws are seeded by the call itself, so equal calls draw equal one-time
         passwords and order ids on any fork, and a re-applied request issues the password its
-        recorded confirmation carries.
+        recorded confirmation carries. Arguments are what identify a request: two requests with
+        equal arguments but different cart contents draw the same password, and identical pending
+        requests collapse into one.
         """
         self.traces[index].append(FunctionCall(function=name, args=args))
         _call_randomness.generator = random.Random(f"{name}:{json.dumps(args, sort_keys=True, default=str)}")

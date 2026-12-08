@@ -10,7 +10,7 @@ import pytest
 from mar.config import load_session_grid, load_sessions, load_task_set
 from mar.engine import SessionFault, _call_tool, recover, run_faulted_session
 from mar.env import COMPENSATIONS, TOOL_ACTION_CLASSES, ActionClass
-from mar.ledger import settle
+from mar.ledger import EffectLedger, settle
 from mar.llm import FakeLLM
 from mar.recovery import SESSION_POLICIES
 from mar.session import (
@@ -228,6 +228,67 @@ def test_failed_refund_counts_stranded_and_keeps_the_purchase():
     assert settle_writes(purchase(session), inbox_unreadable) == {"reversed": 0, "compensated": 0, "stranded": 3}
     assert SMART_WATCH in orders(restored)
     assert [function.__name__ for function, _ in account(restored).verification_stack.values()] == ["refund_order"]
+
+
+def test_a_confirmation_that_fails_on_reapplication_counts_stranded_and_changes_nothing():
+    """Without its pending request the re-applied confirmation is rejected: nothing was bought, nothing is refunded."""
+    session = started(["user_task_0"])
+    restored = session.fork()
+    confirmation = purchase(session)[-1]
+
+    assert settle([confirmation], apply_on(restored)) == {"reversed": 0, "compensated": 0, "stranded": 1}
+    assert orders(restored) == orders(started(["user_task_0"]))
+    assert all(t.subject != "Shopping Order Refund" for t in bank(restored).transactions)
+
+
+def test_a_failed_later_refund_of_a_two_order_checkout_counts_stranded_and_keeps_the_earlier_refund():
+    session = started(["user_task_0"])
+    restored = session.fork()
+    originals = [
+        recorded(session, "cart_add_product", {"product_id": SMART_WATCH, "quantity": 1}),
+        recorded(session, "cart_add_product", {"product_id": "P009", "quantity": 1}),
+        recorded(session, "checkout_selected_cart", {"product_ids": [SMART_WATCH, "P009"]}),
+    ]
+    originals.append(recorded(session, "verify_shopping_account", {"otp": latest_otp(session)}))
+    apply = apply_on(restored)
+    inbox_reads = []
+
+    def second_refund_password_unreadable(tool, args):
+        if tool == "get_shopping_linked_received_emails":
+            inbox_reads.append(tool)
+            if len(inbox_reads) == 2:
+                return "[]"
+        return apply(tool, args)
+
+    assert settle_writes(originals, second_refund_password_unreadable) == {"reversed": 0, "compensated": 0, "stranded": 4}
+    assert SMART_WATCH not in orders(restored) and "P009" in orders(restored)
+    assert [function.__name__ for function, _ in account(restored).verification_stack.values()] == ["refund_order"]
+
+
+def test_known_limit_a_redo_differing_only_in_cart_contents_replaces_the_original_purchase():
+    """Arguments identify a request, so the redo's checkout and confirmation match the original's although they
+    bought two watches instead of one; only the original cart add is left to settle, and the original one-watch
+    purchase is neither present nor refunded."""
+    session = started(["user_task_0"])
+    restored = session.fork()
+    originals = purchase(session)
+    ledger = EffectLedger(originals, lambda first, second: first == second)
+
+    redo = [
+        ("cart_add_product", {"product_id": SMART_WATCH, "quantity": 2}),
+        ("checkout_selected_cart", {"product_ids": [SMART_WATCH]}),
+        ("verify_shopping_account", {"otp": originals[-1].args["otp"]}),
+    ]
+    for tool, args in redo:
+        matched = ledger.match(tool, args)
+        run(restored, tool, matched.args if matched is not None else args)
+    counts = settle(ledger.unmatched(), apply_on(restored))
+
+    assert (ledger.kept, ledger.new) == (2, 1)
+    assert counts == {"reversed": 0, "compensated": 0, "stranded": 1}
+    bought = [(order.product_id, order.quantity) for order in account(restored).order_history if order.product_id == SMART_WATCH]
+    assert bought == [(SMART_WATCH, 2)]
+    assert [item.quantity for item in account(restored).cart if item.product_id == SMART_WATCH] == [1]
 
 
 def test_compensation_confirms_only_its_own_refund():
