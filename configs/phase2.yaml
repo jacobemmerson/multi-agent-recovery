@@ -25,3 +25,4 @@ clean_runs: 3
 # floor on the smoke session was 0.58-0.83 per stage kind.
 primary_metric: recovered_correctness
 benchmark_version: v1.2
+frozen_git_sha: a10b431
