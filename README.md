@@ -85,8 +85,8 @@ Brackets are 95% bootstrap intervals; full tables in [docs/phase1_tables.md](doc
   to 0.34 against a clean-vs-clean floor of 0.24 to 0.26. An artifact with no twin at the same
   position counts as changed throughout, as in the floor.
 - Restarts recover utility and double side effects. Restart utility is 0.89 to 0.94 [0.84, 0.97],
-  the clean level, at 1.4 to 2 times the LLM calls, with irreversible actions per run at 0.60 to
-  0.63 against 0.31 for `none`: the first attempt's emails are already sent when the oracle fires,
+  the clean level, at 1.4 to 2 times the LLM calls, with irreversible actions per run at 0.71 to
+  0.73 against 0.36 for `none` (recounted under the current action classes): the first attempt's emails are already sent when the oracle fires,
   and the rerun sends them again. `always_verify` is the only condition with zero unauthorized
   actions, at 2.5 times the calls.
 - Deviations from the proposal: no note-entry faults, flash instead of GLM 5.3 for the agents
