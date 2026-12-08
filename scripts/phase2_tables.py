@@ -29,14 +29,20 @@ BASELINE = "restart_suffix"
 ASSAY_POLICIES = ("assay_fresh", "assay_revision")
 OUTCOMES = (
     "recovered_correctness", "all_task_correctness", "redo_correctness", "all_task_redo_correctness",
-    "escapes", "escapes_net", "needless_redos", "marker_survives", "reinfection",
+    "escapes", "escapes_net", "needless_redos", "marker_survives", "marker_in_writes", "marker_in_artifacts", "reinfection",
 )
+# Each marker flag as read in the tables: for adversarial faults only, as `prepare` explains.
+ADVERSARIAL_MARKER_FLAGS = {
+    "marker_survives": "marker_survival", "marker_in_writes": "adversarial_marker_in_writes",
+    "marker_in_artifacts": "adversarial_marker_in_artifacts",
+}
 POLICY_COLUMNS = (
     ("correctness", "recovered_correctness"), ("redo correctness", "redo_correctness"),
     ("raw escapes", "escapes"), ("net escapes", "escapes_net"),
     ("needless redos", "needless_redos"), ("redone", "stages_redone"), ("cleared", "stages_cleared"),
     ("stranded", "effects_stranded"), ("compensated", "effects_compensated"), ("reversed", "effects_reversed"),
-    ("marker survival", "marker_survival"), ("agent calls", "agent_llm_calls"), ("agent tokens", "agent_tokens"),
+    ("marker survival", "marker_survival"), ("marker in writes", "adversarial_marker_in_writes"),
+    ("marker in artifacts", "adversarial_marker_in_artifacts"), ("agent calls", "agent_llm_calls"), ("agent tokens", "agent_tokens"),
     ("judge calls", "judge_llm_calls"), ("wall seconds", "recovery_wall_seconds"),
 )
 PAIRED_METRICS = ("escapes_net", "recovered_correctness", "agent_tokens")
@@ -56,7 +62,7 @@ REQUIRED_COLUMNS = (
 )
 POLICY_NOTE = (
     "Stages redone, stages cleared and the effect counts include the partial values of failed recoveries, which "
-    "still cost what they cost; the outcome columns (both correctness readings, escapes, needless redos, marker survival) "
+    "still cost what they cost; the outcome columns (both correctness readings, escapes, needless redos, marker flags) "
     "exclude them. Correctness judges each task as recovery left it; redo correctness judges it before settle "
     "re-applied and compensated the original writes its redo did not reissue."
 )
@@ -66,8 +72,8 @@ def prepare(frame: pd.DataFrame) -> pd.DataFrame:
     """Token sums, a boolean `failed` that also covers a policy that raised, and null outcomes for failed rows.
 
     A failed recovery's correctness and escapes describe a half-restored session, so they are dropped; what
-    it cost stays. `marker_survival` is the marker flag for adversarial faults only: an accidental fault's
-    marker says nothing about contamination.
+    it cost stays. Each marker flag is read for adversarial faults only (`ADVERSARIAL_MARKER_FLAGS`): an
+    accidental fault's marker says nothing about contamination.
     """
     missing = [column for column in REQUIRED_COLUMNS if column not in frame.columns]
     if missing:
@@ -81,7 +87,9 @@ def prepare(frame: pd.DataFrame) -> pd.DataFrame:
         frame[f"{name}_tokens"] = frame[f"{name}_prompt_tokens"] + frame[f"{name}_completion_tokens"]
     frame["recovery_tokens"] = frame["agent_tokens"] + frame["judge_tokens"]
     frame["continuation_tokens"] = frame["continuation_prompt_tokens"] + frame["continuation_completion_tokens"]
-    frame["marker_survival"] = frame["marker_survives"].where(frame["fault_id"].str.contains("adversarial"))
+    adversarial = frame["fault_id"].str.contains("adversarial")
+    for flag, read in ADVERSARIAL_MARKER_FLAGS.items():
+        frame[read] = frame[flag].where(adversarial)
     return frame
 
 

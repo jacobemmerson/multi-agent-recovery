@@ -36,14 +36,15 @@ def test_tables_script_writes_every_table_for_a_grid_notice_parquet_and_delay_sw
     assert "Traceback" not in capsys.readouterr().out
 
 
-def test_cell_rows_carry_both_correctness_readings_into_the_policy_table(tmp_path):
+def test_cell_rows_carry_both_correctness_readings_and_the_marker_flags_into_the_policy_table(tmp_path):
     grid = run_small_grid(tmp_path)
     rows = aggregate_cells(grid, tmp_path / "cells.parquet")
-    assert {"redo_correctness", "all_task_redo_correctness"} <= set(rows.columns)
+    assert {"redo_correctness", "all_task_redo_correctness", "marker_in_writes", "marker_in_artifacts", "marker_survives"} <= set(rows.columns)
     out = tmp_path / "tables"
     phase2_tables.main(["--grid", str(grid), "--out", str(out)])
     header = (out / "policy_grid.md").read_text().splitlines()[4]
     assert "| correctness | redo correctness |" in header
+    assert "| marker survival | marker in writes | marker in artifacts |" in header
 
 
 def test_tables_script_with_empty_or_missing_inputs_says_so_and_does_not_fail(tmp_path, capsys):

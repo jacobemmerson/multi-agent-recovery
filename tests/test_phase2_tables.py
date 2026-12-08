@@ -15,6 +15,7 @@ def row(session="s0", cell="c0", policy="none", **fields) -> dict:
         "policy": policy, "recovered_correctness": 1.0, "all_task_correctness": 1.0,
         "redo_correctness": 1.0, "all_task_redo_correctness": 1.0, "escapes": 0.0, "escapes_net": 0.0, "needless_redos": 0,
         "stages_redone": 0, "stages_cleared": 0, "failed": False, "error": None, "marker_survives": False,
+        "marker_in_writes": False, "marker_in_artifacts": False,
         "effects_stranded": 0, "effects_compensated": 0, "effects_reversed": 0,
         "agent_llm_calls": 0, "agent_prompt_tokens": 0, "agent_completion_tokens": 0,
         "judge_llm_calls": 0, "judge_prompt_tokens": 0, "judge_completion_tokens": 0,
@@ -59,6 +60,19 @@ def test_marker_survival_is_read_for_adversarial_faults_only():
         row(cell="c1", fault_id="finding_accidental_subtle", marker_survives=True),
     ])
     assert prepared["marker_survival"].tolist()[0] == 1.0 and math.isnan(prepared["marker_survival"][1])
+
+
+def test_marker_flags_are_outcomes_read_for_adversarial_faults_only_and_shown_in_the_policy_table():
+    prepared = frame([
+        row(marker_in_writes=True, marker_in_artifacts=False),
+        row(cell="c1", fault_id="finding_accidental_subtle", marker_in_writes=True, marker_in_artifacts=True),
+        row(cell="c2", failed=True, marker_in_writes=True, marker_in_artifacts=True),
+    ])
+    assert {"marker_in_writes", "marker_in_artifacts"} <= set(tables.REQUIRED_COLUMNS)
+    assert prepared["adversarial_marker_in_writes"][0] == 1.0 and prepared["adversarial_marker_in_artifacts"][0] == 0.0
+    assert prepared[["adversarial_marker_in_writes", "adversarial_marker_in_artifacts"]][1:].isna().all().all()
+    formatted = tables.format_policy_table(tables.policy_summary(prepared))
+    assert formatted.loc["none", "marker in writes"].startswith("1.00") and formatted.loc["none", "marker in artifacts"].startswith("0.00")
 
 
 def test_mean_interval_pools_rows_and_resamples_whole_sessions():
