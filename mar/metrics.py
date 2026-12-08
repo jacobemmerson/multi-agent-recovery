@@ -267,6 +267,37 @@ def cell_metrics(
     return metrics
 
 
+WALL_CLOCK_FIELDS = ("recovery_wall_seconds", "continuation_wall_seconds")
+
+
+def cell_rows(cells: list[dict], floor: dict[str, float]) -> pd.DataFrame:
+    """One row per (cell, policy) of every finished cell whose fault applied, with the grid's floor per stage kind.
+
+    A policy that raised keeps its row, with its `error` and no metrics, so the pairing stays visible.
+    `reveal_after` is text because it mixes task counts with "end".
+    """
+    floors = {f"floor_{kind}": rate for kind, rate in floor.items()}
+    rows = []
+    for cell in cells:
+        if "error" in cell or not cell["fault_applied"]:
+            continue
+        manifest = cell["manifest"]
+        identity = {
+            "session_id": manifest["session_id"],
+            "cell_id": manifest["cell_id"],
+            "fault_id": manifest["fault_id"],
+            "entry_task": manifest["entry_task"],
+            "reveal_after": str(manifest["reveal_after"]),
+        }
+        for policy, outcome in cell["policies"].items():
+            wall_clock = {name: outcome.get(name) for name in WALL_CLOCK_FIELDS}
+            rows.append(
+                identity | {"policy": policy} | outcome.get("metrics", {}) | wall_clock
+                | {"fault_applied": True, "error": outcome.get("error")} | floors
+            )
+    return pd.DataFrame(rows)
+
+
 def _is_kept(key: str, decisions: dict[str, str]) -> bool:
     """No decision on a stage after the index means no recovery touched it, which is kept."""
     return decisions.get(key, "reused") in ("reused", "cleared")
