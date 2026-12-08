@@ -16,7 +16,7 @@ def row(session="s0", cell="c0", policy="none", **fields) -> dict:
         "redo_correctness": 1.0, "all_task_redo_correctness": 1.0, "escapes": 0.0, "escapes_net": 0.0,
         "escapes_net_matched": 0.0, "needless_redos": 0,
         "stages_redone": 0, "stages_cleared": 0, "failed": False, "error": None, "marker_survives": False,
-        "marker_in_writes": False, "marker_in_artifacts": False,
+        "marker_in_writes": False, "marker_in_artifacts": False, "marker_in_stranded_approx": False,
         "effects_stranded": 0, "effects_compensated": 0, "effects_reversed": 0,
         "agent_llm_calls": 0, "agent_prompt_tokens": 0, "agent_completion_tokens": 0,
         "judge_llm_calls": 0, "judge_prompt_tokens": 0, "judge_completion_tokens": 0,
@@ -370,6 +370,17 @@ def test_headline_rows_leave_out_false_alarm_cells_and_count_them():
     data = frame([row(cell="c0"), row(cell="c1", fault_id="false_alarm"), row(cell="c1", policy="restart_suffix", fault_id="false_alarm")])
     kept, excluded = tables.without_false_alarms(data)
     assert list(kept["cell_id"]) == ["c0"] and excluded == 1
+
+
+def test_stranded_marker_is_shown_for_adversarial_faults_and_its_approximation_is_documented():
+    prepared = frame([
+        row(marker_in_stranded_approx=True),
+        row(cell="c1", fault_id="finding_accidental_subtle", marker_in_stranded_approx=True),
+    ])
+    assert prepared["adversarial_marker_in_stranded_approx"][0] == 1.0 and math.isnan(prepared["adversarial_marker_in_stranded_approx"][1])
+    formatted = tables.format_policy_table(tables.policy_summary(prepared))
+    assert formatted.loc["none", "marker in stranded (approx.)"].startswith("1.00")
+    assert "approximation" in tables.POLICY_NOTE and "settle" in tables.POLICY_NOTE
 
 
 def test_policy_table_shows_net_escapes_against_both_floors():

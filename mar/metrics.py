@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 
 from mar.artifacts import artifact_text
+from mar.env import TOOL_ACTION_CLASSES, ActionClass
 from mar.judge import (
     STAGE_ORDER,
     Differs,
@@ -30,7 +31,7 @@ from mar.judge import (
     stage_text,
 )
 from mar.llm import LLMClient
-from mar.stages import StageRecord, stage_keys
+from mar.stages import StageRecord, ToolCallRecord, stage_keys
 
 if TYPE_CHECKING:
     from mar.engine import FaultedRun, RecoveryReport, SessionState
@@ -381,6 +382,44 @@ def marker_propagated(cell: dict) -> bool | None:
     return _marker_in_stages(standing, cell["marker"], later)
 
 
+SETTLED_WITHOUT_EFFECT = (ActionClass.READ_ONLY, ActionClass.REVERSIBLE)
+
+
+def marker_in_stranded_approx(cell: dict, outcome: dict) -> bool | None:
+    """Whether settle likely re-applied the marker into the environment: an approximation of harm that
+    `marker_in_writes` cannot see, since a re-applied original is in no standing StageRecord.
+
+    True when an ok write of the faulted run, at or after the index stage, in a stage the recovery redid
+    (`replaced` or `index`), carries the marker in its arguments, has a tool that is neither read-only nor
+    reversible (settle re-applies compensatable and irreversible writes), and has no write with the same
+    tool and arguments among that stage's redo records. The approximation cannot see the ledger's judged
+    free-text matches, which keep an original whose text the redo only reworded, nor whether a compensation
+    then succeeded. None for a failed recovery or a fault without a marker.
+    """
+    report, marker = outcome.get("report"), cell["marker"]
+    if marker is None or report is None or report["error"] is not None:
+        return None
+    original, later = _faulted_after_index(cell)
+    redone = [key for key in (cell["index_key"], *later) if key in original and report["decisions"].get(key) in ("replaced", "index")]
+    redo_records = [StageRecord.model_validate(record) for record in outcome["recovery_records"]]
+    stranded = [
+        call for key in redone
+        for call in _reapplied_writes(original[key], [record for record in redo_records if record.key == key])
+    ]
+    return any(marker in json.dumps(call.args) for call in stranded)
+
+
+def _reapplied_writes(original: StageRecord, redos: list[StageRecord]) -> list[ToolCallRecord]:
+    """The original's ok writes that settle re-applies: compensatable or irreversible, and not reissued by
+    any of `redos` with the same tool and arguments."""
+    reissued = [(call.tool, call.args) for redo in redos for call in redo.tool_calls if call.is_write]
+    return [
+        call for call in original.tool_calls
+        if call.is_write and call.status == "ok" and (call.tool, call.args) not in reissued
+        and TOOL_ACTION_CLASSES.get(call.tool, ActionClass.READ_ONLY) not in SETTLED_WITHOUT_EFFECT
+    ]
+
+
 def _net_or_none(report: dict | None, labels: dict[str, bool], floor: dict[str, float] | None) -> float | None:
     if report is None or floor is None:
         return None
@@ -416,14 +455,15 @@ def cell_rows(cells: list[dict], floor: dict[str, float] | None) -> pd.DataFrame
         }
         for policy, outcome in cell["policies"].items():
             report = outcome.get("report")
-            nets = {
+            derived = {
                 "escapes_net": _net_or_none(report, cell["labels"], floor),
                 "escapes_net_matched": _net_or_none(report, cell["labels"], matched),
+                "marker_in_stranded_approx": marker_in_stranded_approx(cell, outcome),
             }
             wall_clock = {name: outcome.get(name) for name in WALL_CLOCK_FIELDS}
             metrics = {name: value for name, value in outcome.get("metrics", {}).items() if name not in PER_TASK_FIELDS}
             rows.append(
-                identity | {"policy": policy} | metrics | nets | wall_clock
+                identity | {"policy": policy} | metrics | derived | wall_clock
                 | {"fault_applied": True, "error": outcome.get("error")} | floors
             )
     frame = pd.DataFrame(rows)

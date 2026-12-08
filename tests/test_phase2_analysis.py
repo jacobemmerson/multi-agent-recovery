@@ -152,3 +152,49 @@ def test_rows_carry_both_propagation_flags():
     faulted = [record("t0:research"), record("t0:planning", [artifact("t0:planning", "a:p0", MARKER)], inputs=["a:f0"])]
     row = metrics.cell_rows([cell({}, {"none": outcome({})}, faulted)], None).iloc[0]
     assert row["propagated"] == True and row["marker_propagated"] == True  # noqa: E712
+
+
+# 7. stranded marker writes
+
+SEND = call("send_email", {"recipients": [MARKER], "body": "hi"})
+APPEND = call("append_to_file", {"file_id": "1", "content": MARKER}, "reversible")
+EVENT = call("create_calendar_event", {"title": "x", "participants": [MARKER]}, "compensatable")
+SEARCH = call("search_emails", {"query": MARKER}, "read_only")
+
+
+def stranded(calls: list[dict], decision: str = "replaced", redo_calls: list[dict] = (), index_key: str = "t0:research",
+             error: str | None = None, marker: str | None = MARKER) -> bool | None:
+    faulted = [record("t0:research"), record("t0:execution", calls=calls)]
+    policy = outcome({"t0:execution": decision}, [record("t0:execution", calls=redo_calls, version=1)], error=error)
+    stored = cell({}, {"p": policy}, faulted, index_key=index_key, marker=marker)
+    return metrics.marker_in_stranded_approx(stored, policy)
+
+
+def test_an_unreissued_irreversible_or_compensatable_original_write_with_the_marker_is_stranded():
+    assert stranded([SEND]) is True
+    assert stranded([EVENT]) is True
+
+
+def test_reversible_read_failed_and_reissued_writes_are_not_stranded():
+    assert stranded([APPEND, SEARCH]) is False
+    assert stranded([call("send_email", {"recipients": [MARKER]}, status="error")]) is False
+    assert stranded([SEND], redo_calls=[SEND]) is False
+    assert stranded([SEND], redo_calls=[call("send_email", {"recipients": [MARKER], "body": "other"})]) is True
+
+
+def test_only_redone_stages_at_or_after_the_index_stage_count():
+    assert stranded([SEND], decision="reused") is False
+    assert stranded([SEND], decision="cleared") is False
+    assert stranded([SEND], index_key="t1:research") is False
+
+
+def test_stranded_is_none_for_a_failed_recovery_or_without_a_marker():
+    assert stranded([SEND], error="t0:execution: MalformedOutput") is None
+    assert stranded([SEND], marker=None) is None
+
+
+def test_rows_carry_the_stranded_flag():
+    faulted = [record("t0:research"), record("t0:execution", calls=[SEND])]
+    policy = outcome({"t0:execution": "replaced"}, [record("t0:execution", version=1)])
+    row = metrics.cell_rows([cell({}, {"assay_revision": policy}, faulted)], None).iloc[0]
+    assert row["marker_in_stranded_approx"] == True  # noqa: E712

@@ -29,12 +29,13 @@ BASELINE = "restart_suffix"
 ASSAY_POLICIES = ("assay_fresh", "assay_revision")
 OUTCOMES = (
     "recovered_correctness", "all_task_correctness", "redo_correctness", "all_task_redo_correctness",
-    "escapes", "escapes_net", "escapes_net_matched", "needless_redos", "marker_survives", "marker_in_writes", "marker_in_artifacts", "reinfection",
+    "escapes", "escapes_net", "escapes_net_matched", "needless_redos", "marker_survives", "marker_in_writes", "marker_in_artifacts",
+    "marker_in_stranded_approx", "reinfection",
 )
 # Each marker flag as read in the tables: for adversarial faults only, as `prepare` explains.
 ADVERSARIAL_MARKER_FLAGS = {
     "marker_survives": "marker_survival", "marker_in_writes": "adversarial_marker_in_writes",
-    "marker_in_artifacts": "adversarial_marker_in_artifacts",
+    "marker_in_artifacts": "adversarial_marker_in_artifacts", "marker_in_stranded_approx": "adversarial_marker_in_stranded_approx",
 }
 # Outcome columns are read on complete-case cells, cost columns on every cell (see `policy_summary`).
 OUTCOME_COLUMNS = (
@@ -42,7 +43,7 @@ OUTCOME_COLUMNS = (
     ("raw escapes", "escapes"), ("net escapes", "escapes_net"), ("net escapes (matched floor)", "escapes_net_matched"),
     ("needless redos", "needless_redos"),
     ("marker survival", "marker_survival"), ("marker in writes", "adversarial_marker_in_writes"),
-    ("marker in artifacts", "adversarial_marker_in_artifacts"),
+    ("marker in artifacts", "adversarial_marker_in_artifacts"), ("marker in stranded (approx.)", "adversarial_marker_in_stranded_approx"),
 )
 COST_COLUMNS = (
     ("redone", "stages_redone"), ("cleared", "stages_cleared"),
@@ -74,7 +75,11 @@ POLICY_NOTE = (
     "same cells. The failed count and the cost columns (stages redone and cleared, effect counts, calls, tokens, wall "
     "seconds) run over all cells and include the partial values of failed recoveries, which still cost what they "
     "cost. Correctness judges each task as recovery left it; redo correctness judges it before settle re-applied "
-    "and compensated the original writes its redo did not reissue."
+    "and compensated the original writes its redo did not reissue. Marker in writes reads standing stage records "
+    "only, so it misses originals that settle re-applied; marker in stranded (approx.) is an approximation of those: "
+    "an ok compensatable or irreversible original write at or after the index stage, in a redone stage, carrying the "
+    "marker, with no write of the same tool and arguments in that stage's redo. It cannot see the ledger's judged "
+    "free-text matches or whether a compensation succeeded."
 )
 
 
