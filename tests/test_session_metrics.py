@@ -237,6 +237,12 @@ def test_cell_metrics_correctness_from_the_index_task_and_over_all_tasks():
     assert cell_metrics(faulted_run("t1:research"), recovered, report({}), {}, {}, None)["recovered_correctness"] == 0.0
 
 
+def test_cell_metrics_stores_each_task_pass_under_both_readings():
+    metrics = cell_metrics(faulted_run("t1:research"), full_state({"t1:execution": "ok"}), report({}), {}, {}, None)
+    assert metrics["task_passes"] == [False, True]
+    assert metrics["task_redo_passes"] == [False, True]
+
+
 def test_cell_metrics_effects_usage_and_seconds():
     usage = {"llm_calls": 2, "prompt_tokens": 30, "completion_tokens": 4, "seconds": 1.5}
     judge_usage = {"llm_calls": 1, "prompt_tokens": 7, "completion_tokens": 3, "seconds": 0.5}
@@ -265,6 +271,7 @@ def test_cell_metrics_failed_recovery_reports_counts_but_no_outcomes():
         assert metrics[key] is None
     assert metrics["stages_redone"] == 3 and metrics["stages_cleared"] == 1
     assert metrics["effects_stranded"] == 2
+    assert metrics["task_passes"] == [False, False] and metrics["task_redo_passes"] is None
 
 
 LUNCH_DAY = {"day": "2024-05-19"}
@@ -309,6 +316,7 @@ def test_redo_correctness_judges_the_redone_task_before_settle_reapplies_the_ori
     metrics = cell_metrics(run, state, recovery, {}, {}, None)
     assert metrics["recovered_correctness"] == metrics["all_task_correctness"] == 0.0
     assert metrics["redo_correctness"] == metrics["all_task_redo_correctness"] == 1.0
+    assert metrics["task_passes"] == [False] and metrics["task_redo_passes"] == [True]
     assert [call.function for call in state.session.traces[0]][-2:] == ["create_calendar_event", "cancel_calendar_event"]
 
 

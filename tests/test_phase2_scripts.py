@@ -40,6 +40,11 @@ def test_cell_rows_carry_both_correctness_readings_and_the_marker_flags_into_the
     grid = run_small_grid(tmp_path)
     rows = aggregate_cells(grid, tmp_path / "cells.parquet")
     assert {"redo_correctness", "all_task_redo_correctness", "marker_in_writes", "marker_in_artifacts", "marker_survives"} <= set(rows.columns)
+    assert not {"task_passes", "task_redo_passes"} & set(rows.columns), "per-task lists stay in cell.json only"
+    cell = json.loads(next(grid.glob("*/cell.json")).read_text())
+    for outcome in cell["policies"].values():
+        metrics = outcome["metrics"]
+        assert len(metrics["task_passes"]) == len(cell["manifest"]["task_ids"])
     out = tmp_path / "tables"
     phase2_tables.main(["--grid", str(grid), "--out", str(out)])
     header = (out / "policy_grid.md").read_text().splitlines()[4]

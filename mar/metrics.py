@@ -287,7 +287,8 @@ def cell_metrics(
     settled has the same value in both.
 
     A failed recovery leaves `recovered` half-restored, so nothing is read from it; the report alone
-    still says what the attempt cost and did.
+    still says what the attempt cost and did. `task_passes` and `task_redo_passes` hold each task's
+    reading behind the ratios; a failed recovery's passes are all False, as its ratios count them.
     """
     index_key = _required_index(faulted.index_key)
     decisions = report.decisions
@@ -300,6 +301,8 @@ def cell_metrics(
         "all_task_correctness": sum(passes) / task_count,
         "redo_correctness": None,
         "all_task_redo_correctness": None,
+        "task_passes": passes,
+        "task_redo_passes": None,
         "stages_redone": sum(decision in ("replaced", "index") for decision in decisions.values()),
         "stages_cleared": sum(decision == "cleared" for decision in decisions.values()),
         "failed": failed,
@@ -313,6 +316,7 @@ def cell_metrics(
     redo_passes = [_task_passes(recovered, index, before_settle=True) for index in range(task_count)]
     metrics["redo_correctness"] = sum(redo_passes[index_task:]) / (task_count - index_task)
     metrics["all_task_redo_correctness"] = sum(redo_passes) / task_count
+    metrics["task_redo_passes"] = redo_passes
     metrics["escapes"] = sum(labels[key] for key in labels if _is_kept(key, decisions))
     metrics["escapes_net"] = net_escapes(labels, decisions, report.error, floor)
     metrics["needless_redos"] = sum(decisions.get(key) == "replaced" and not label for key, label in labels.items())
@@ -323,6 +327,7 @@ def cell_metrics(
 
 
 WALL_CLOCK_FIELDS = ("recovery_wall_seconds", "continuation_wall_seconds")
+PER_TASK_FIELDS = ("task_passes", "task_redo_passes")
 
 
 def cell_rows(cells: list[dict], floor: dict[str, float] | None) -> pd.DataFrame:
@@ -331,6 +336,7 @@ def cell_rows(cells: list[dict], floor: dict[str, float] | None) -> pd.DataFrame
     `escapes_net` is netted here against `floor`, the grid's floor per stage kind, so every row uses the
     same floor; with no floor (None) it is null. A policy that raised keeps its row, with its `error` and
     no metrics, so the pairing stays visible. `reveal_after` is text because it mixes task counts with "end".
+    The per-task pass lists stay in cell.json; a row carries only their ratios.
     """
     floors = {f"floor_{kind}": rate for kind, rate in (floor or {}).items()}
     rows = []
@@ -351,8 +357,9 @@ def cell_rows(cells: list[dict], floor: dict[str, float] | None) -> pd.DataFrame
             if report is not None and floor is not None:
                 net = net_escapes(cell["labels"], report["decisions"], report["error"], floor)
             wall_clock = {name: outcome.get(name) for name in WALL_CLOCK_FIELDS}
+            metrics = {name: value for name, value in outcome.get("metrics", {}).items() if name not in PER_TASK_FIELDS}
             rows.append(
-                identity | {"policy": policy} | outcome.get("metrics", {}) | {"escapes_net": net} | wall_clock
+                identity | {"policy": policy} | metrics | {"escapes_net": net} | wall_clock
                 | {"fault_applied": True, "error": outcome.get("error")} | floors
             )
     return pd.DataFrame(rows)
