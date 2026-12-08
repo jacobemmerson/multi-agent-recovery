@@ -25,6 +25,23 @@ def test_sample_is_even_across_policies_and_kinds_without_replacement():
     assert set(counts) == {2} and len(counts) == 8
 
 
+def test_policies_are_balanced_first_then_kinds_within_each_policy():
+    pool = [candidate("assay_fresh", kind, number) for kind in ("research", "planning", "execution") for number in range(6)]
+    pool += [candidate("assay_revision", "notes", number) for number in range(20)]
+    for seed in range(5):
+        sample = stratified_sample(pool, 8, seed=seed)
+        fresh = [row["kind"] for row in sample if row["policy"] == "assay_fresh"]
+        assert len(fresh) == 4 and sum(row["policy"] == "assay_revision" for row in sample) == 4
+        assert set(fresh) == {"research", "planning", "execution"} and max(map(fresh.count, set(fresh))) == 2
+
+
+def test_a_policy_with_few_stages_gives_its_share_to_the_other():
+    pool = [candidate("assay_fresh", "notes")] * 1 + [candidate("assay_revision", "notes", number) for number in range(10)]
+    pool[0]["stage_key"] = "only"
+    sample = stratified_sample(pool, 6, seed=0)
+    assert len(sample) == 6 and sum(row["policy"] == "assay_fresh" for row in sample) == 1
+
+
 def test_sample_is_uneven_by_one_at_most_and_seeded():
     sample = stratified_sample(pool(), 11, seed=3)
     per_policy = pd.Series([row["policy"] for row in sample]).value_counts()
@@ -43,24 +60,37 @@ def test_fewer_candidates_than_n_returns_all_and_none_returns_none():
     assert stratified_sample([], 40, seed=0) == []
 
 
-def labelled(judge_labels: list[str], hand_labels: list[str]) -> pd.DataFrame:
-    return pd.DataFrame({"judge_label": judge_labels, "hand_label": hand_labels})
+def labelled(twin_labels: list[str], hand_labels: list[str], policies=None, kinds=None) -> pd.DataFrame:
+    count = len(hand_labels)
+    return pd.DataFrame({
+        "twin_label": twin_labels, "hand_label": hand_labels,
+        "policy": policies or ["assay_fresh"] * count, "kind": kinds or ["research"] * count,
+    })
 
 
-def test_score_counts_agreement_and_confirmed_escapes():
-    score = score_hand_labels(labelled(["same", "same", "differs", "same"], ["same", "differs", "differs", "differs"]))
-    assert score == {"labelled": 4, "unlabelled": 0, "agreed": 2, "agreement": 0.5, "confirmed_escapes": 3}
+def test_score_counts_false_clears_by_policy_and_kind_and_the_secondary_agreement():
+    score = score_hand_labels(labelled(
+        ["same", "same", "differs", "same"], ["same", "differs", "differs", "differs"],
+        policies=["assay_fresh", "assay_fresh", "assay_revision", "assay_revision"],
+        kinds=["research", "notes", "notes", "planning"],
+    ))
+    assert score["labelled"] == 4 and score["unlabelled"] == 0
+    assert score["false_clears"] == 3 and score["false_clear_share"] == 0.75
+    assert score["by_policy"] == {"assay_fresh": (1, 2), "assay_revision": (2, 2)}
+    assert score["by_kind"] == {"notes": (2, 2), "planning": (1, 1), "research": (0, 1)}
+    assert score["twin_agreed"] == 2 and score["twin_agreement"] == 0.5
 
 
 def test_score_skips_rows_without_a_hand_label_and_rejects_other_values():
     score = score_hand_labels(labelled(["same", "same", "differs"], ["same", "", " "]))
-    assert score["labelled"] == 1 and score["unlabelled"] == 2 and score["agreement"] == 1.0 and score["confirmed_escapes"] == 0
+    assert score["labelled"] == 1 and score["unlabelled"] == 2 and score["false_clears"] == 0 and score["false_clear_share"] == 0.0
     with pytest.raises(ValueError, match="maybe"):
         score_hand_labels(labelled(["same"], ["maybe"]))
 
 
-def test_score_of_nothing_labelled_has_no_agreement():
-    assert score_hand_labels(labelled(["same"], [""]))["agreement"] is None
+def test_score_of_nothing_labelled_has_no_shares():
+    score = score_hand_labels(labelled(["same"], [""]))
+    assert score["false_clear_share"] is None and score["twin_agreement"] is None and score["by_policy"] == {}
 
 
 def assay_grid(tmp_path, **echo):
@@ -73,8 +103,8 @@ def test_cleared_stages_reads_original_and_redone_text_and_label(tmp_path):
     rows = cleared_stages(assay_grid(tmp_path))
     assert rows and {row["policy"] for row in rows} <= set(ASSAY)
     row = next(row for row in rows if row["policy"] == "assay_fresh")
-    assert {"session_id", "cell_id", "policy", "stage_key", "kind", "task_prompt", "original_text", "redone_text", "judge_label"} == set(row)
-    assert row["session_id"] == "s0" and row["cell_id"].startswith("s0-") and row["judge_label"] in ("same", "differs")
+    assert {"session_id", "cell_id", "policy", "stage_key", "kind", "task_prompt", "original_text", "redone_text", "twin_label"} == set(row)
+    assert row["session_id"] == "s0" and row["cell_id"].startswith("s0-") and row["twin_label"] in ("same", "differs")
     assert row["task_prompt"] and row["original_text"] and row["redone_text"]
     assert row["stage_key"].endswith(row["kind"])
 
@@ -105,7 +135,7 @@ def test_sheet_shows_only_the_prompt_the_two_texts_and_an_empty_label(tmp_path, 
     assert list(sheet.columns) == list(SHEET_COLUMNS) and list(key.columns) == list(KEY_COLUMNS)
     assert (sheet["hand_label"] == "").all() and sheet["row_id"].is_unique and list(sheet["row_id"]) == list(key["row_id"])
     raw = out.read_text()
-    hidden = set(key["policy"]) | set(key["cell_id"]) | set(key["stage_key"]) | {"judge_label", "original_side", "assay_"}
+    hidden = set(key["policy"]) | set(key["cell_id"]) | set(key["stage_key"]) | {"twin_label", "original_side", "assay_"}
     assert not any(value in raw for value in hidden)
 
 
@@ -117,21 +147,24 @@ def test_key_says_which_side_is_the_original_and_sides_are_randomised_and_seeded
         source = truth[(key_row["cell_id"], key_row["policy"], key_row["stage_key"])]
         original, redone = ("text_left", "text_right") if key_row["original_side"] == "left" else ("text_right", "text_left")
         assert sheet_row[original] == source["original_text"] and sheet_row[redone] == source["redone_text"]
-        assert key_row["judge_label"] == source["judge_label"]
+        assert key_row["twin_label"] == source["twin_label"]
     assert set(key["original_side"]) == {"left", "right"}
     export(tmp_path, capsys)
     assert read(key_path(out)).equals(key)
 
 
-def test_score_labels_joins_the_sheet_to_the_key(tmp_path, capsys):
+def test_score_labels_joins_the_sheet_to_the_key_and_prints_false_clears_before_agreement(tmp_path, capsys):
     _, out = export(tmp_path, capsys, n="3")
     sheet, key = read(out), read(key_path(out))
     sheet.loc[0, "hand_label"] = "differs"
-    sheet.loc[1, "hand_label"] = key.loc[1, "judge_label"]
+    sheet.loc[1, "hand_label"] = key.loc[1, "twin_label"]
     sheet.to_csv(out, index=False)
     main(["cells", "score-labels", str(out), "--key", str(key_path(out))])
     printed = capsys.readouterr().out
-    assert "labelled 2, unlabelled 1" in printed and "confirmed escapes: 1" in printed
+    assert "labelled 2, unlabelled 1" in printed and "false clears (judged differs): 1 of 2" in printed
+    assert "by policy" in printed and "by stage kind" in printed
+    assert printed.index("false clears") < printed.index("by policy") < printed.index("by stage kind") < printed.index("secondary")
+    assert printed.index("secondary") < printed.index("twin_label")
 
 
 def test_sample_cleared_with_fewer_than_n_exports_all_and_says_so(tmp_path, capsys):

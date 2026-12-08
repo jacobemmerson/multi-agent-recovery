@@ -58,7 +58,7 @@ def main(argv: list[str] | None = None) -> None:
     sample_cleared.add_argument("--n", type=int, default=40)
     sample_cleared.add_argument("--seed", type=int, default=0)
     sample_cleared.add_argument("--out", type=Path, required=True)
-    score_labels = cells.add_parser("score-labels", help="agreement of a hand-labelled export with the stored labels")
+    score_labels = cells.add_parser("score-labels", help="false clears from a hand-labelled sheet, and its agreement with the twin labels")
     score_labels.add_argument("labels", type=Path, help="the hand-labelled sheet from sample-cleared")
     score_labels.add_argument("--key", type=Path, required=True, help="the .key.csv written beside the sheet")
 

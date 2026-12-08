@@ -382,46 +382,72 @@ def paired_difference(frame: pd.DataFrame, value: str, policy_a: str, policy_b: 
 
 
 SHEET_COLUMNS = ("row_id", "task_prompt", "text_left", "text_right", "hand_label")
-KEY_COLUMNS = ("row_id", "session_id", "cell_id", "policy", "stage_key", "kind", "original_side", "judge_label")
+KEY_COLUMNS = ("row_id", "session_id", "cell_id", "policy", "stage_key", "kind", "original_side", "twin_label")
 HAND_LABEL_VALUES = ("same", "differs")
 
 
-def stratified_sample(candidates: list[dict], n: int, seed: int) -> list[dict]:
-    """Up to `n` candidates without replacement, as even as possible across (policy, kind) strata.
+def _round_robin(total: int, capacity: dict, rng: random.Random) -> dict:
+    """Split `total` as evenly as the capacities allow: one unit at a time to each key in a seeded random
+    order, skipping keys that are full, so a small key's unused share goes to the others."""
+    counts = dict.fromkeys(capacity, 0)
+    order = sorted(capacity)
+    rng.shuffle(order)
+    while total > 0 and any(counts[key] < capacity[key] for key in order):
+        for key in order:
+            if total > 0 and counts[key] < capacity[key]:
+                counts[key] += 1
+                total -= 1
+    return counts
 
-    Strata take turns, in a seeded random order, each giving one random candidate per round, so a thin
-    stratum is exhausted early and its share goes to the others. Fewer than `n` candidates returns all.
-    """
+
+def stratified_sample(candidates: list[dict], n: int, seed: int) -> list[dict]:
+    """Up to `n` candidates without replacement: split as evenly as possible across policies first, then
+    across stage kinds within each policy, then drawn at random within each kind. Fewer than `n`
+    candidates returns all."""
     rng = random.Random(seed)
-    strata: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    strata: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
     for candidate in candidates:
-        strata[(candidate["policy"], candidate["kind"])].append(candidate)
-    queues = [rng.sample(members, len(members)) for _, members in sorted(strata.items())]
-    rng.shuffle(queues)
+        strata[candidate["policy"]][candidate["kind"]].append(candidate)
+    per_policy = _round_robin(n, {policy: sum(map(len, kinds.values())) for policy, kinds in strata.items()}, rng)
     sample: list[dict] = []
-    while len(sample) < n and any(queues):
-        for queue in queues:
-            if queue and len(sample) < n:
-                sample.append(queue.pop())
+    for policy, quota in per_policy.items():
+        per_kind = _round_robin(quota, {kind: len(members) for kind, members in strata[policy].items()}, rng)
+        for kind, count in per_kind.items():
+            sample += rng.sample(strata[policy][kind], count)
     return sample
 
 
-def score_hand_labels(frame: pd.DataFrame) -> dict:
-    """Agreement of `hand_label` with the stored `judge_label`, over rows that have a hand label.
+def _false_clears(labelled: pd.DataFrame, by: str) -> dict[str, tuple[int, int]]:
+    """Per value of `by`, the labelled cleared stages a human judged `differs` and all labelled ones."""
+    return {
+        value: (int((group["hand_label"] == "differs").sum()), len(group))
+        for value, group in sorted(labelled.groupby(by))
+    }
 
-    `confirmed_escapes` counts the labelled rows a human judged `differs`: cleared stages that should
-    have been replaced. Agreement is None when nothing is labelled.
+
+def score_hand_labels(frame: pd.DataFrame) -> dict:
+    """What a human's `hand_label` says about cleared stages, from rows with columns `hand_label`,
+    `twin_label`, `policy` and `kind`.
+
+    The human compares the original stage with the redone one, the pair the clearing decision was about, so
+    `differs` is a false clear: the stage should have been replaced. `twin_label` is the faulted run's
+    contamination label against its interventional twin, a different pair, so its agreement with the hand
+    label is only secondary. Shares and agreement are None when nothing is labelled.
     """
     hand = frame["hand_label"].fillna("").astype(str).str.strip()
     unknown = sorted(set(hand[hand != ""]) - set(HAND_LABEL_VALUES))
     if unknown:
         raise ValueError(f"hand_label must be 'same' or 'differs', found {unknown}")
-    labelled = hand != ""
-    agreed = int((hand[labelled] == frame.loc[labelled, "judge_label"]).sum())
+    labelled = frame.assign(hand_label=hand)[hand != ""]
+    false_clears = int((labelled["hand_label"] == "differs").sum())
+    agreed = int((labelled["hand_label"] == labelled["twin_label"]).sum())
     return {
-        "labelled": int(labelled.sum()),
-        "unlabelled": int((~labelled).sum()),
-        "agreed": agreed,
-        "agreement": float(agreed / labelled.sum()) if labelled.any() else None,
-        "confirmed_escapes": int((hand == "differs").sum()),
+        "labelled": len(labelled),
+        "unlabelled": int((hand == "").sum()),
+        "false_clears": false_clears,
+        "false_clear_share": false_clears / len(labelled) if len(labelled) else None,
+        "by_policy": _false_clears(labelled, "policy"),
+        "by_kind": _false_clears(labelled, "kind"),
+        "twin_agreed": agreed,
+        "twin_agreement": agreed / len(labelled) if len(labelled) else None,
     }
