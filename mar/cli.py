@@ -55,13 +55,13 @@ def main(argv: list[str] | None = None) -> None:
 
     notice = sub.add_parser("notice-control", help="notice control on a grid's clean runs")
     notice_run = notice.add_subparsers(dest="notice_command", required=True).add_parser(
-        "run", help="four arms on one stage per kind of each session's first clean run; not resumable"
+        "run", help="four arms on one stage per kind of each session's first clean run; resumes finished pairs"
     )
     notice_run.add_argument("config", type=Path)
     notice_run.add_argument("--runs-dir", type=Path, required=True, help="the directory holding <grid name>/clean")
     notice_run.add_argument("--seed", type=int, default=0, help="draws the input each notice names")
     notice_run.add_argument("--workers", type=int, default=4, help="concurrent sessions")
-    notice_run.add_argument("--limit", type=int, help="only the first N (session, stage kind) pairs")
+    notice_run.add_argument("--limit", type=int, help="only the first N (session, stage kind) pairs, spread across kinds and sessions")
     notice_run.add_argument("--out", type=Path, required=True)
 
     args = parser.parse_args(argv)
@@ -143,4 +143,6 @@ def _cells(args: argparse.Namespace) -> None:
 def _notice_control(args: argparse.Namespace) -> None:
     from mar.cells import run_notice_control
 
-    run_notice_control(args.config, args.runs_dir, args.out, seed=args.seed, workers=args.workers, limit=args.limit)
+    result = run_notice_control(args.config, args.runs_dir, args.out, seed=args.seed, workers=args.workers, limit=args.limit)
+    if result.missing:
+        raise SystemExit(1)
