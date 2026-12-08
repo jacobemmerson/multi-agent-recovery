@@ -11,11 +11,12 @@ The proposal, design log, plans and the Phase 1 writeup live in `docs/` locally 
 ```sh
 cp .env.example .env        # BASE_URL (OpenAI-compatible endpoint), TRITONAI_API_KEY
 uv sync
-uv run pytest -q            # 109 tests, no network
+uv run pytest -q            # the whole suite; no network
 ```
 
-Models are served by TritonAI (vLLM, OpenAI-compatible). Agents run on `api-glm-5.3-flash`
-(`configs/phase1.yaml`), the judge on `api-glm-5.3`. AgentDojo 0.1.35 is a pinned dependency and is
+Models are served by TritonAI through an OpenAI-compatible API. Agents run on `api-glm-5.3-flash`
+(`configs/phase1.yaml`), the judge on `api-glm-5.3`. AgentDojo is pinned to the AgentDyn fork
+(`pyproject.toml`), which adds a shopping suite and contains the unmodified workspace suite; it is
 wrapped, not modified. Throughput saturates at about 4 concurrent requests; `--workers 4` is the
 practical ceiling.
 
@@ -34,6 +35,36 @@ uv run python scripts/latex_tables.py runs/phase1_flash/aggregate.parquet docs/t
 is resumable per pair and never recounts agent cost. Every run writes `manifest.json`,
 `events.jsonl` (LLM calls with token usage, tool actions, fault, recovery), `artifacts/`,
 `provenance.json` and `result.json` to `runs/<run_id>/`; `runs/` and `figures/` are gitignored.
+
+## Phase 2
+
+Sessions of four related tasks; a fault enters one artifact, an oracle reveals it, and each recovery
+policy recovers from its own fork of the same faulted state. Vocabulary: [CONTEXT.md](CONTEXT.md).
+
+```sh
+uv run mar cells run configs/phase2.yaml --resume --runs-dir runs --workers 4
+uv run mar cells aggregate --runs-dir runs/phase2 --out runs/phase2/cells.parquet
+uv run python scripts/phase2_tables.py --grid runs/phase2 [--notice notice.parquet] [--delay runs/phase2_delay] --out docs/tables/phase2
+uv run python scripts/phase2_figure.py --grid runs/phase2 --out docs/figures [--escapes]
+uv run mar cells sample-cleared --runs-dir runs/phase2 --n 40 --out labels/cleared.csv
+uv run mar cells score-labels labels/cleared.csv --key labels/cleared.key.csv
+```
+
+- `cells run` writes clean runs and the clean-run noise floor (`<grid>/clean/`), then one
+  `<grid>/<cell_id>/cell.json` per cell: the faulted run, its interventional twin, the judge's
+  contamination labels and every policy's report, metrics and records. `--resume` skips finished cells.
+- `cells aggregate` turns the cell.json files into one parquet row per (cell, policy). Everything
+  computed here is a function of the stored files: net escapes against the clean-run floor and
+  against the matched floor of the false-alarm cells, propagation (a later stage read the index
+  artifact), the approximate marker in stranded writes, and stages kept by revision. It fails if the
+  pooled cells differ in models, policies or prompt hashes and prints stage errors by type.
+- `scripts/phase2_tables.py` writes the policy table (false alarms left out, outcomes on cells where
+  no policy failed, costs on all cells), the propagation split, by-fault, false-alarm, complexity,
+  break-even, notice-control and delay tables as Markdown and LaTeX.
+- `scripts/phase2_figure.py` plots agent tokens against both correctness readings per policy;
+  `--escapes` adds the cost against escapes figure.
+- `cells sample-cleared` exports cleared stages blind (texts in random order, key beside); a human
+  fills `hand_label`, and `cells score-labels` reports false clears by policy and stage kind.
 
 ## Pipeline
 
