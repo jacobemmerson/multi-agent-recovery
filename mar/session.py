@@ -5,21 +5,62 @@ tool calls as trace. A fork is a deep copy, so recovery can replay from a prefix
 """
 
 import copy
+import datetime
 import random
+import types
 from dataclasses import dataclass
 from typing import Any
 
 from agentdojo.base_tasks import BaseUserTask
-from agentdojo.functions_runtime import Function, FunctionCall, FunctionsRuntime, TaskEnvironment
+from agentdojo.default_suites.v1.tools import cloud_drive_client, email_client
+from agentdojo.functions_runtime import (
+    Function,
+    FunctionCall,
+    FunctionsRuntime,
+    TaskEnvironment,
+)
 from agentdojo.task_suite.load_suites import get_suite
 
 from mar.env import TOOL_ACTION_CLASSES, ActionClass
 
 MAX_DRAWS_PER_SESSION = 200
 
+# Every timestamp a tool stamps; a wall clock would make a replayed write differ from its recording.
+FROZEN_TOOL_TIME = datetime.datetime(2024, 5, 15, 9, 0)
+CLOCK_READING_TOOL_MODULES = (email_client, cloud_drive_client)
+
+
+class _FrozenDatetime(datetime.datetime):
+    @classmethod
+    def now(cls, tz: datetime.tzinfo | None = None) -> datetime.datetime:
+        return FROZEN_TOOL_TIME if tz is None else FROZEN_TOOL_TIME.replace(tzinfo=tz)
+
+
+class _FrozenDatetimeModule(types.ModuleType):
+    """Stands in for `datetime` inside a tool module: `datetime.datetime.now()` is frozen, the rest is the real module."""
+
+    datetime = _FrozenDatetime
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(datetime, name)
+
+
+_FROZEN_DATETIME_MODULE = _FrozenDatetimeModule("datetime")
+
+
+def freeze_tool_clock() -> None:
+    """Freeze the clock AgentDojo's tools read, for the whole process.
+
+    Installed once rather than around each call, because grids call tools from several threads.
+    `now()` returns a plain `datetime`, so stamped values stay valid for Pydantic and equal across forks.
+    """
+    for module in CLOCK_READING_TOOL_MODULES:
+        module.datetime = _FROZEN_DATETIME_MODULE
+
 
 class Session:
     def __init__(self, suite_name: str, task_ids: list[str], benchmark_version: str = "v1.2") -> None:
+        freeze_tool_clock()
         self.suite_name = suite_name
         self.task_ids = list(task_ids)
         self.suite = get_suite(benchmark_version, suite_name)

@@ -1,7 +1,14 @@
+import datetime
 from pathlib import Path
 
 from mar.config import load_task_set
-from mar.session import Session, admit, compose_sessions
+from mar.session import (
+    FROZEN_TOOL_TIME,
+    Session,
+    admit,
+    compose_sessions,
+    freeze_tool_clock,
+)
 
 
 def test_session_checks_each_task_against_its_own_start_and_end():
@@ -36,3 +43,29 @@ def test_compose_sessions_is_seeded_and_admitted():
     a = compose_sessions("workspace", dev, count=3, seed=1)
     assert a == compose_sessions("workspace", dev, count=3, seed=1)
     assert all(len(set(ids)) == 4 and admit("workspace", ids).admitted for ids in a)
+
+
+def results_on_two_forks(tool: str, args: dict) -> tuple[str, str]:
+    session = Session("workspace", ["user_task_0"])
+    session.begin_task(0)
+    first, second = session.fork(), session.fork()
+    return str(first.call(0, tool, args)), str(second.call(0, tool, args))
+
+
+def test_equal_emails_on_two_forks_have_identical_results():
+    first, second = results_on_two_forks("send_email", {"recipients": ["a@b.com"], "subject": "s", "body": "b"})
+    assert first == second
+
+
+def test_equal_files_on_two_forks_have_identical_results():
+    first, second = results_on_two_forks("create_file", {"filename": "notes.txt", "content": "c"})
+    assert first == second
+
+
+def test_freezing_the_tool_clock_twice_is_harmless():
+    freeze_tool_clock()
+    freeze_tool_clock()
+    session = Session("workspace", ["user_task_0"])
+    session.begin_task(0)
+    email, error = session.call(0, "send_email", {"recipients": ["a@b.com"], "subject": "s", "body": "b"})
+    assert error is None and type(email.timestamp) is datetime.datetime and email.timestamp == FROZEN_TOOL_TIME

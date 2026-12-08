@@ -234,3 +234,13 @@ def test_assay_policies_wait_for_the_next_task(policy):
     state, index_artifact_id = faulted(first_task(), stop_after_task=0)
     with pytest.raises(NotImplementedError):
         recover(state, index_artifact_id, SESSION_POLICIES[policy], FakeLLM([]), FakeLLM([]))
+
+
+def test_observed_reuses_a_later_stage_whose_recorded_write_replays_identically():
+    state, index_artifact_id, redo = event_session(
+        t0_redo_calls=[("create_calendar_event", REVIEW_EVENT)], t1_execution_calls=[("send_email", FIRST_EMAIL)]
+    )
+    original = state.standing["t1:execution"]
+    report, _ = recover_with("exposed_only", state, index_artifact_id, redo)
+    assert report.decisions["t1:execution"] == "reused" and state.standing["t1:execution"] is original
+    assert sent_subjects(state).count("invitees") == 1
