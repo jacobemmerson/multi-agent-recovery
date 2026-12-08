@@ -38,7 +38,17 @@ from mar.engine import (
 )
 from mar.faults import FaultTemplate, load_templates
 from mar.llm import EndpointError, LLMClient, OpenAICompatibleClient
-from mar.metrics import cell_metrics, cell_rows, contamination_labels, reinfection, stage_noise_floor
+from mar.judge import stage_text
+from mar.metrics import (
+    LABEL_COLUMNS,
+    cell_metrics,
+    cell_rows,
+    contamination_labels,
+    reinfection,
+    score_hand_labels,
+    stage_noise_floor,
+    stratified_sample,
+)
 from mar.recovery import SESSION_POLICIES
 from mar.run import build_manifest, run_jobs
 from mar.session import Session
@@ -531,6 +541,58 @@ def aggregate_cells(grid_dir: Path, out: Path) -> pd.DataFrame:
     applied = len(loaded) - errored - unapplied
     print(f"{len(loaded)} cells: applied {applied}, unapplied {unapplied}, errored {errored}; {len(frame)} rows to {out}")
     return frame
+
+
+def cleared_stages(grid_dir: Path) -> list[dict[str, Any]]:
+    """Every stage an assay policy cleared in a finished cell, with both texts and the judge's label.
+
+    The original is the faulted run's last record of the stage and the redone one the recovery's last, both
+    as stored in cell.json. Cells that errored or whose fault did not apply have no policies and add nothing.
+    """
+    rows = []
+    for path in sorted(grid_dir.glob("*/cell.json")):
+        cell = json.loads(path.read_text())
+        if "error" in cell or not cell.get("policies"):
+            continue
+        manifest = cell["manifest"]
+        session = Session(manifest["suite"], manifest["task_ids"], manifest["benchmark_version"])
+        original = {record.key: record for record in map(StageRecord.model_validate, cell["faulted_records"])}
+        for policy, outcome in cell["policies"].items():
+            if "report" not in outcome:
+                continue
+            redone = {record.key: record for record in map(StageRecord.model_validate, outcome["recovery_records"])}
+            for key, decision in outcome["report"]["decisions"].items():
+                if decision != "cleared":
+                    continue
+                rows.append({
+                    "session_id": manifest["session_id"], "cell_id": manifest["cell_id"], "policy": policy,
+                    "stage_key": key, "kind": original[key].kind,
+                    "task_prompt": session.prompt(original[key].task_index),
+                    "original_text": stage_text(original[key]), "redone_text": stage_text(redone[key]),
+                    "judge_label": "differs" if cell["labels"][key] else "same",
+                })
+    return rows
+
+
+def sample_cleared(grid_dir: Path, n: int, seed: int, out: Path) -> int:
+    """Write `n` cleared stages, stratified, to a CSV with an empty `hand_label` column; returns how many."""
+    available = cleared_stages(grid_dir)
+    sample = stratified_sample(available, n, seed)
+    frame = pd.DataFrame(sample, columns=list(LABEL_COLUMNS)).fillna({"hand_label": ""})
+    out.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(out, index=False)
+    note = f"; only {len(available)} cleared stages available, all exported" if len(available) < n else ""
+    print(f"wrote {len(sample)} of {len(available)} cleared stages to {out}{note}")
+    return len(sample)
+
+
+def score_hand_label_file(path: Path) -> dict:
+    """Print and return the agreement of a hand-labelled CSV with the stored labels."""
+    score = score_hand_labels(pd.read_csv(path, dtype=str, keep_default_na=False))
+    agreement = "n/a" if score["agreement"] is None else f"{score['agreement']:.2f} ({score['agreed']}/{score['labelled']})"
+    print(f"labelled {score['labelled']}, unlabelled {score['unlabelled']}; agreement with the stored label: {agreement}")
+    print(f"cleared stages a human judged differs, confirmed escapes: {score['confirmed_escapes']}")
+    return score
 
 
 NOTICE_CONTROL_KINDS: tuple[StageKind, ...] = ("research", "planning", "notes")

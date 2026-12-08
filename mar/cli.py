@@ -53,6 +53,14 @@ def main(argv: list[str] | None = None) -> None:
     cells_aggregate.add_argument("--runs-dir", type=Path, required=True, help="the grid directory, runs/<name>")
     cells_aggregate.add_argument("--out", type=Path, required=True)
 
+    sample_cleared = cells.add_parser("sample-cleared", help="export cleared stages for hand labels")
+    sample_cleared.add_argument("--runs-dir", type=Path, required=True, help="the grid directory, runs/<name>")
+    sample_cleared.add_argument("--n", type=int, default=40)
+    sample_cleared.add_argument("--seed", type=int, default=0)
+    sample_cleared.add_argument("--out", type=Path, required=True)
+    score_labels = cells.add_parser("score-labels", help="agreement of a hand-labelled export with the stored labels")
+    score_labels.add_argument("labels", type=Path)
+
     notice = sub.add_parser("notice-control", help="notice control on a grid's clean runs")
     notice_run = notice.add_subparsers(dest="notice_command", required=True).add_parser(
         "run", help="four arms on one stage per kind of each session's first clean run; resumes finished pairs"
@@ -136,8 +144,12 @@ def _cells(args: argparse.Namespace) -> None:
 
     if args.cells_command == "run":
         cells.run_grid(args.config, args.runs_dir, args.resume, workers=args.workers, limit=args.limit)
-    else:
+    elif args.cells_command == "aggregate":
         cells.aggregate_cells(args.runs_dir, args.out)
+    elif args.cells_command == "sample-cleared":
+        cells.sample_cleared(args.runs_dir, args.n, args.seed, args.out)
+    else:
+        cells.score_hand_label_file(args.labels)
 
 
 def _notice_control(args: argparse.Namespace) -> None:
