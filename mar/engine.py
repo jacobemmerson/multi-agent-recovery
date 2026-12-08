@@ -159,6 +159,13 @@ class _StageLLM(MeteredLLM):
         return response
 
 
+# The same task's stages whose outputs can enter a stage's prompt; research reads earlier tasks' notes instead.
+# Execution is given only the findings its plan steps cite, so research reaches it through planning alone.
+PROMPT_SOURCES: dict[StageKind, tuple[StageKind, ...]] = {
+    "research": (), "planning": ("research",), "execution": ("planning",), "notes": ("research", "planning", "execution"),
+}
+
+
 def run_stage(
     state: SessionState,
     task_index: int,
@@ -214,7 +221,7 @@ def run_stage(
         runtime = StageToolRuntime(session, task_index, record, id_prefix, ledger=ledger)
         _execute_plan(record, standing("planning"), standing("research"), retracted, inputs, recording, runtime)
     else:
-        artifacts = standing("research") + standing("planning") + standing("execution")
+        artifacts = [artifact for source in PROMPT_SOURCES["notes"] for artifact in standing(source)]
         record.input_ids = [artifact.id for artifact in artifacts]
         record.outputs = _run_agent(record, lambda: produce(Scribe(), {**inputs, "artifacts": artifacts})) or []
     return record
@@ -438,6 +445,7 @@ class _Recovery:
         self.index_key = _producing_stage(self.original, index_artifact_id)
         self.traced = _traced(state, index_artifact_id)
         self.withdrawn = {index_artifact_id}
+        self.added: set[str] = set()
         self.replanned: set[int] = set()
         self.report = RecoveryReport(policy.name)
         usage = self.report.judge_usage
@@ -472,12 +480,20 @@ class _Recovery:
             return True
         if self.policy.depends == "traced":
             return any(artifact.id in self.traced for artifact in record.outputs)
-        if self._read_withdrawn(record):
+        if self._read_withdrawn(record) or self._read_added(record):
             return True
         return not replay(self.state.session.fork(), record.task_index, record, compare=True)
 
     def _read_withdrawn(self, record: StageRecord) -> bool:
         return any(input_id in self.withdrawn for input_id in record.input_ids)
+
+    def _read_added(self, record: StageRecord) -> bool:
+        """Whether a replaced stage added an artifact this stage's prompt would now show."""
+        if record.kind == "research":
+            sources = self.state.notes_before(record.task_index)
+        else:
+            sources = [artifact for kind in PROMPT_SOURCES[record.kind] for artifact in self.state.outputs(record.task_index, kind)]
+        return any(artifact.id in self.added for artifact in sources)
 
     def _reuse(self, record: StageRecord, decision: Decision) -> None:
         replayed = self.state.session.fork()
@@ -534,10 +550,13 @@ class _Recovery:
         return texts_equivalent(original, redone, self.judge)
 
     def _replace(self, record: StageRecord, redone: StageRecord, ledger: EffectLedger | None) -> None:
-        """Adopt the redo. Originals a revision kept stay valid; every other original output is withdrawn."""
+        """Adopt the redo. Originals a revision kept stay valid; every other original output is withdrawn,
+        and every redone output the original lacked is added."""
         self.state.standing[record.key] = redone
         kept = {artifact.id for artifact in redone.outputs}
-        self.withdrawn.update(artifact.id for artifact in record.outputs if artifact.id not in kept)
+        original = {artifact.id for artifact in record.outputs}
+        self.withdrawn.update(original - kept)
+        self.added.update(kept - original)
         if record.kind == "planning":
             self.replanned.add(record.task_index)
         if ledger is not None:

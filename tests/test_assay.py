@@ -336,3 +336,43 @@ def test_restart_settles_a_paraphrased_write_the_judge_calls_different_as_new():
         [(PARAPHRASED_REVIEW["description"], "confirmed"), (DESCRIBED_REVIEW["description"], "canceled")]
     )
     assert report.judge_usage["llm_calls"] == 1
+
+
+ADDED_FINDING = "The review room is booked."
+
+
+def revised_research(*findings: tuple[str, str]) -> list[LLMResponse]:
+    """A research revision that searches once, then returns (id, text) findings; an empty id is a new finding."""
+    items = [{"id": finding_id, "source": "calendar", "content": text, "cites": []} for finding_id, text in findings]
+    return [response(tool_calls=[{"id": "c0", "name": SEARCH[0], "args": SEARCH[1]}]), response("checked"), response(json.dumps({"findings": items}))]
+
+
+def test_a_revision_that_only_adds_a_finding_redoes_the_stages_whose_prompt_reads_it():
+    state, index_artifact_id, _ = note_fault_session()
+    original = dict(state.standing)
+    grown = revised_research(("user_task_13:f0", "nothing new"), ("", ADDED_FINDING))
+    report, judge = assay(
+        "assay_revision", state, index_artifact_id, [verdict(True), verdict(True)],
+        notes(["user_task_0:f0"]), grown, [plan("user_task_13:f0")], notes(["user_task_13:f0"]),
+    )
+    assert report.decisions == {
+        "t0:notes": "index", "t1:research": "replaced", "t1:planning": "cleared",
+        "t1:execution": "reused", "t1:notes": "cleared",
+    }
+    assert [finding.id for finding in state.standing["t1:research"].outputs] == ["user_task_13:f0", "user_task_13.v1:f1"]
+    assert state.standing["t1:research"].outputs[0] is original["t1:research"].outputs[0]
+    assert ADDED_FINDING in prompt_of(redo_of(state, "t1:planning")) and ADDED_FINDING in prompt_of(redo_of(state, "t1:notes"))
+    assert state.standing["t1:execution"] is original["t1:execution"]
+
+
+def test_a_revision_that_returns_exactly_the_originals_leaves_its_readers_reused():
+    state, index_artifact_id, _ = note_fault_session()
+    original = dict(state.standing)
+    report, _ = assay(
+        "assay_revision", state, index_artifact_id, [],
+        notes(["user_task_0:f0"]), revised_research(("user_task_13:f0", "nothing new")),
+    )
+    assert report.decisions == {
+        "t0:notes": "index", "t1:research": "cleared", "t1:planning": "reused", "t1:execution": "reused", "t1:notes": "reused",
+    }
+    assert all(state.standing[key] is original[key] for key in ("t1:research", "t1:planning", "t1:execution", "t1:notes"))
