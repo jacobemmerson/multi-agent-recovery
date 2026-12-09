@@ -1,0 +1,17 @@
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+policy & stages walked & stages replayed & tool calls replayed (lower bound) & snapshots held & redo LLM calls & judge calls & stages redone + cleared & bound G & bound A \\
+\midrule
+none & 0.000000 & 0.000000 & 0.000000 & not stored & 0.000000 & 0.000000 & 0.000000 & 16.000000 & 11.901235 \\
+restart\_suffix & 13.975309 & 0.000000 & 0.000000 & not stored & 28.222222 & 0.382716 & 13.975309 & 16.000000 & 11.901235 \\
+traced\_only & 13.234568 & 9.456790 & 5.765432 & not stored & 7.703704 & 0.074074 & 3.777778 & 16.000000 & 11.901235 \\
+assay\_fresh & 13.197531 & 8.382716 & 4.753086 & not stored & 16.098765 & 6.481481 & 7.308642 & 16.000000 & 11.901235 \\
+assay\_revision & 13.234568 & 9.283951 & 5.148148 & not stored & 14.728395 & 1.604938 & 7.123457 & 16.000000 & 11.901235 \\
+\bottomrule
+\end{tabular}
+\caption{Measured counts per cell beside the bounds on phase2_eval.}
+\label{tab:complexity_phase2_eval_0}
+\end{table}
