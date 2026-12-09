@@ -3,7 +3,7 @@ import json
 import pandas as pd
 
 from mar.cells import aggregate_cells, run_grid
-from scripts import phase2_figure, phase2_tables
+from scripts import phase2_figure, phase2_mismatch, phase2_overhead, phase2_tables
 from tests.test_cells import StageEcho, config_file
 from tests.test_phase2_tables import notice_rows
 
@@ -110,3 +110,30 @@ def test_propagation_tables_say_how_propagation_is_read_and_that_false_alarms_ar
     assert "read the index artifact" in text and "1 false-alarm cells left out" in text
     assert "marker reached a later stage in 1 of 1 cells with a marker" in text
     assert "partial values of failed recoveries" in (out / "policy_grid.md").read_text()
+
+
+def test_overhead_script_rebuilds_every_clean_run_and_reports_fork_and_record_sizes(tmp_path):
+    grid = run_small_grid(tmp_path)
+    out = tmp_path / "overhead.md"
+    phase2_overhead.main(["--grid", str(grid), "--out", str(out)])
+    rows = pd.read_csv(out.with_suffix(".csv"))
+    assert len(rows) == len(list(grid.glob("clean/*/run*.json"))) > 0
+    assert (rows["stages"] > 0).all() and (rows["fork_bytes"] > 0).all() and (rows["output_bytes"] > 0).all()
+    assert f"({len(rows)} runs)" in out.read_text()
+
+
+def test_mismatch_script_gives_every_affected_gate_decision_exactly_one_reason(tmp_path, capsys):
+    grid = run_small_grid(tmp_path)
+    cells = [json.loads(path.read_text()) for path in grid.glob("*/cell.json")]
+    affected = sum(
+        decision in phase2_mismatch.AFFECTED
+        for cell in cells if cell["fault_applied"]
+        for policy in phase2_mismatch.GATE_POLICIES
+        for decision in cell["policies"][policy]["report"]["decisions"].values()
+    )
+    reasons = phase2_mismatch.grid_reasons(grid)
+    assert sum(reasons.values()) == affected > 0
+    assert {reason for reason, _, _ in reasons} <= set(phase2_mismatch.REASONS)
+    assert any(reason == "read withdrawn" for reason, _, _ in reasons), "a stage that read the index artifact"
+    phase2_mismatch.main(["--grid", str(grid)])
+    assert f"grid: {affected} affected stages" in capsys.readouterr().out
