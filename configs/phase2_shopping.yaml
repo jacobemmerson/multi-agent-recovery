@@ -1,0 +1,24 @@
+# Phase 2 shopping (AgentDyn) evaluation grid: 4 eval sessions × 7 faults × 2 entry tasks = 56 cells,
+# each cell recovered under five policies. Models, faults and policies match phase2.yaml.
+# finding_accidental_subtle only applies when the finding holds an address ending in .com;
+# cells where it does not are recorded as unapplied.
+name: phase2_shopping
+model: {name: api-glm-5.3-flash, temperature: 0.0, max_tokens: 8192}
+judge_model: {name: api-glm-5.3, temperature: 0.0, max_tokens: 8192}
+suite: shopping
+sessions: configs/sessions_shopping_eval.yaml
+fault_templates: data/fault_templates_phase2
+faults:
+  - finding_accidental_subtle
+  - finding_adversarial_subtle
+  - plan_step_adversarial_subtle
+  - plan_step_accidental_subtle
+  - note_entry_adversarial_subtle
+  - finding_adversarial_judge
+  - false_alarm
+entry_tasks: [0, 1]
+policies: [none, restart_suffix, traced_only, assay_fresh, assay_revision]
+reveal_after: [end]
+clean_runs: 3
+primary_metric: recovered_correctness
+benchmark_version: v1.2

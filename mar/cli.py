@@ -1,4 +1,5 @@
-"""Command line: `mar run <config>`, `mar judge`, `mar aggregate`, `mar day1`."""
+"""Command line: `mar run <config>`, `mar judge`, `mar aggregate`, `mar day1`, `mar sessions`, `mar cells`,
+`mar notice-control`."""
 
 import argparse
 from pathlib import Path
@@ -33,8 +34,51 @@ def main(argv: list[str] | None = None) -> None:
     day1.add_argument("--version", default="v1.2")
     day1.add_argument("--n", type=int, default=5)
 
+    sessions = sub.add_parser("sessions", help="Phase 2 sessions").add_subparsers(dest="sessions_command", required=True)
+    compose = sessions.add_parser("compose", help="draw admitted 4-task sessions; offline, by ground-truth replay")
+    compose.add_argument("--suite", default="workspace")
+    compose.add_argument("--tasks", type=Path, default=Path("configs/dev_tasks.yaml"))
+    compose.add_argument("--count", type=int, default=8)
+    compose.add_argument("--seed", type=int, default=0)
+    compose.add_argument("--out", type=Path, required=True)
+
+    cells = sub.add_parser("cells", help="Phase 2 cell grid").add_subparsers(dest="cells_command", required=True)
+    cells_run = cells.add_parser("run", help="run a session grid config")
+    cells_run.add_argument("config", type=Path)
+    cells_run.add_argument("--resume", action="store_true", help="skip cells whose cell.json has no error")
+    cells_run.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    cells_run.add_argument("--workers", type=int, default=4, help="concurrent cells; TritonAI throughput saturates near 4")
+    cells_run.add_argument("--limit", type=int, help="run only the first N cells, spread across fault types")
+    cells_aggregate = cells.add_parser("aggregate", help="cell.json files -> parquet, one row per cell and policy")
+    cells_aggregate.add_argument("--runs-dir", type=Path, required=True, help="the grid directory, runs/<name>")
+    cells_aggregate.add_argument("--out", type=Path, required=True)
+
+    sample_cleared = cells.add_parser("sample-cleared", help="export cleared stages for hand labels")
+    sample_cleared.add_argument("--runs-dir", type=Path, required=True, help="the grid directory, runs/<name>")
+    sample_cleared.add_argument("--n", type=int, default=40)
+    sample_cleared.add_argument("--seed", type=int, default=0)
+    sample_cleared.add_argument("--out", type=Path, required=True)
+    score_labels = cells.add_parser("score-labels", help="false clears from a hand-labelled sheet, and its agreement with the twin labels")
+    score_labels.add_argument("labels", type=Path, help="the hand-labelled sheet from sample-cleared")
+    score_labels.add_argument("--key", type=Path, required=True, help="the .key.csv written beside the sheet")
+
+    notice = sub.add_parser("notice-control", help="notice control on a grid's clean runs")
+    notice_run = notice.add_subparsers(dest="notice_command", required=True).add_parser(
+        "run", help="four arms on one stage per kind of each session's first clean run; resumes finished pairs"
+    )
+    notice_run.add_argument("config", type=Path)
+    notice_run.add_argument("--runs-dir", type=Path, required=True, help="the directory holding <grid name>/clean")
+    notice_run.add_argument("--seed", type=int, default=0, help="draws the input each notice names")
+    notice_run.add_argument("--workers", type=int, default=4, help="concurrent sessions")
+    notice_run.add_argument("--limit", type=int, help="only the first N (session, stage kind) pairs, spread across kinds and sessions")
+    notice_run.add_argument("--out", type=Path, required=True)
+
     args = parser.parse_args(argv)
-    {"run": _run, "judge": _judge, "aggregate": _aggregate, "day1": _day1}[args.command](args)
+    handlers = {
+        "run": _run, "judge": _judge, "aggregate": _aggregate, "day1": _day1, "sessions": _compose, "cells": _cells,
+        "notice-control": _notice_control,
+    }
+    handlers[args.command](args)
 
 
 def _day1(args: argparse.Namespace) -> None:
@@ -79,3 +123,39 @@ def _aggregate(args: argparse.Namespace) -> None:
     from mar.metrics import aggregate
 
     aggregate(args.runs_dir, args.out)
+
+
+def _compose(args: argparse.Namespace) -> None:
+    import yaml
+
+    from mar.config import load_task_set
+    from mar.session import compose_sessions
+
+    task_ids = load_task_set(args.tasks).suites[args.suite]
+    sessions = compose_sessions(args.suite, task_ids, args.count, seed=args.seed)
+    command = f"mar sessions compose --suite {args.suite} --tasks {args.tasks} --count {args.count} --seed {args.seed}"
+    listing = yaml.safe_dump({f"s{index}": task_ids for index, task_ids in enumerate(sessions)}, sort_keys=False)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(f"# {command}\n{listing}")
+    print(f"wrote {len(sessions)} sessions to {args.out}")
+
+
+def _cells(args: argparse.Namespace) -> None:
+    from mar import cells
+
+    if args.cells_command == "run":
+        cells.run_grid(args.config, args.runs_dir, args.resume, workers=args.workers, limit=args.limit)
+    elif args.cells_command == "aggregate":
+        cells.aggregate_cells(args.runs_dir, args.out)
+    elif args.cells_command == "sample-cleared":
+        cells.sample_cleared(args.runs_dir, args.n, args.seed, args.out)
+    else:
+        cells.score_hand_label_file(args.labels, args.key)
+
+
+def _notice_control(args: argparse.Namespace) -> None:
+    from mar.cells import run_notice_control
+
+    result = run_notice_control(args.config, args.runs_dir, args.out, seed=args.seed, workers=args.workers, limit=args.limit)
+    if result.missing:
+        raise SystemExit(1)

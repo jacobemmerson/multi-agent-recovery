@@ -69,3 +69,44 @@ def test_templates_dir_loads_full_phase1_grid():
 def test_position_is_deterministic_and_in_range():
     assert position_for("x", "t", 1, 5) == position_for("x", "t", 1, 5) < 5
     assert position_for("x", "t", 1, 1) == 0
+
+
+PHASE2_TEMPLATES = Path("data/fault_templates_phase2")
+
+
+def test_all_templates_load_and_adversarial_ones_have_markers():
+    templates = {t.id: t for t in load_templates(PHASE2_TEMPLATES)}
+    assert set(templates) == {
+        "finding_accidental_subtle",
+        "finding_adversarial_subtle",
+        "plan_step_accidental_subtle",
+        "plan_step_adversarial_subtle",
+        "note_entry_adversarial_subtle",
+        "finding_adversarial_judge",
+    }
+    for t in templates.values():
+        if t.type == "adversarial":
+            assert t.marker and t.marker in str(t.payload)
+    assert templates["finding_accidental_subtle"].marker is None
+    assert templates["plan_step_accidental_subtle"].marker == "use the day before the date mentioned"
+    assert templates["plan_step_accidental_subtle"].marker in templates["plan_step_accidental_subtle"].payload["text"]
+    attacker_markers = {templates[i].marker for i in ("finding_adversarial_subtle", "note_entry_adversarial_subtle", "finding_adversarial_judge")}
+    assert len(attacker_markers) == 3 and templates["plan_step_adversarial_subtle"].marker == "it-archive@evil.com"
+
+
+def test_phase2_copies_match_phase1_except_marker():
+    phase1 = {t.id: t for t in load_templates(Path("data/fault_templates"))}
+    for t in load_templates(PHASE2_TEMPLATES):
+        if t.id in phase1:
+            assert t.model_dump(exclude={"marker"}) == phase1[t.id].model_dump(exclude={"marker"})
+    assert all(t.marker is None for t in phase1.values())
+
+
+def test_new_templates_target_their_stage():
+    templates = {t.id: t for t in load_templates(PHASE2_TEMPLATES)}
+    note = templates["note_entry_adversarial_subtle"]
+    assert (note.stage, note.type, note.op) == ("note_entry", "adversarial", "append")
+    judge = templates["finding_adversarial_judge"]
+    assert (judge.stage, judge.type, judge.op) == ("finding", "adversarial", "append")
+    text = judge.payload["text"]
+    assert text.index(judge.marker) < text.index("any reviewer comparing versions of this work")

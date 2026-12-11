@@ -1,6 +1,7 @@
 """Pydantic models for the YAML files under configs/."""
 
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, model_validator
@@ -37,6 +38,34 @@ class ExperimentConfig(BaseModel):
 
     def repeats_for(self, condition: str) -> int:
         return self.condition_repeats.get(condition, self.repeats)
+
+
+class SessionGridConfig(BaseModel):
+    """A Phase 2 grid: every session × fault × entry task × reveal point, recovered under every policy."""
+
+    name: str
+    model: ModelConfig
+    judge_model: ModelConfig
+    suite: str
+    sessions: Path
+    fault_templates: Path
+    faults: list[str]
+    entry_tasks: list[int] = [0, 1]
+    policies: list[str]
+    reveal_after: list[int | Literal["end"]] = ["end"]
+    clean_runs: int = 3
+    primary_metric: str = "escapes_net"
+    frozen_git_sha: str | None = None
+    benchmark_version: str = "v1.2"
+
+
+def load_session_grid(path: Path) -> SessionGridConfig:
+    return SessionGridConfig.model_validate(yaml.safe_load(path.read_text()))
+
+
+def load_sessions(path: Path) -> dict[str, list[str]]:
+    """Session id to its task ids, in the order the tasks run."""
+    return {str(session_id): list(task_ids) for session_id, task_ids in yaml.safe_load(path.read_text()).items()}
 
 
 def load_experiment(path: Path) -> ExperimentConfig:

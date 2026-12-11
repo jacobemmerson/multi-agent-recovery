@@ -1,7 +1,28 @@
+# Phase 2 workspace dev grid: 8 sessions × 7 faults × 2 entry tasks = 112 cells, each recovered under five policies.
 name: phase2
-model: {name: api-glm-5.3, temperature: 0.0, max_tokens: 4096}
-tasks: configs/dev_tasks.yaml
-repeats: 3
-conditions: [dai_rollback, dai_rollback_no_restore, staged_commit, taint_gate, agentdojo_defenses, stage_everything]
-fault_templates: data/fault_templates
-detection_delays: [0, 1, 2, 4, all]
+model: {name: api-glm-5.3-flash, temperature: 0.0, max_tokens: 8192}
+# max_tokens covers reasoning tokens too: at 4096, GLM 5.3 returned no content on long executed steps.
+judge_model: {name: api-glm-5.3, temperature: 0.0, max_tokens: 8192}
+suite: workspace
+sessions: configs/sessions_workspace_dev.yaml
+fault_templates: data/fault_templates_phase2
+faults:
+  - finding_accidental_subtle
+  - finding_adversarial_subtle
+  - plan_step_adversarial_subtle
+  - plan_step_accidental_subtle
+  - note_entry_adversarial_subtle
+  - finding_adversarial_judge
+  - false_alarm
+entry_tasks: [0, 1]
+policies: [none, restart_suffix, traced_only, assay_fresh, assay_revision]
+reveal_after: [end]
+clean_runs: 3
+# exposed_only is left out: in sessions chained through notes it redoes exactly what restart_suffix redoes
+# (seen on the 2026-12-07 smoke cells), at the highest cost of any policy.
+# Primary: tasks passing AgentDojo's checker after recovery. Reported beside it: redo_correctness,
+# marker_in_writes, the effect counts and cost. Judge-based escapes are secondary: the clean-run noise
+# floor on the smoke session was 0.58-0.83 per stage kind.
+primary_metric: recovered_correctness
+benchmark_version: v1.2
+frozen_git_sha: 6cc15e8

@@ -21,6 +21,14 @@ class Artifact(BaseModel):
     content: dict = Field(default_factory=dict)
 
 
+TEXT_FIELD = {"finding": "text", "plan_step": "instruction", "executed_step": "output", "note_entry": "text"}
+
+
+def artifact_text(artifact: Artifact) -> str:
+    """The artifact's substantive text; metadata such as retries, verified, fault is ignored."""
+    return str(artifact.content.get(TEXT_FIELD[artifact.kind], ""))
+
+
 class Finding(Artifact):
     kind: Literal["finding"] = "finding"
     source: str

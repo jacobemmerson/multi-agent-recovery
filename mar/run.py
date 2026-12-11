@@ -22,7 +22,7 @@ from agentdojo.functions_runtime import TaskEnvironment
 
 from mar.agents import Executor, Planner, Researcher, ToolResult, Verifier, load_prompt, prompt_hashes, tool_loop
 from mar.artifacts import Artifact, Finding, PlanStep, ProvenanceGraph, ToolAction
-from mar.config import ExperimentConfig, TaskSet, load_experiment, load_task_set
+from mar.config import ExperimentConfig, SessionGridConfig, TaskSet, load_experiment, load_task_set
 from mar.env import TOOL_ACTION_CLASSES, ActionClass, Env
 from mar.faults import FaultTemplate, Oracle, inject, load_templates, position_for, templates_hash
 from mar.llm import LLMClient, LLMResponse
@@ -101,7 +101,7 @@ def git_sha() -> str:
 
 
 def build_manifest(
-    config: ExperimentConfig,
+    config: ExperimentConfig | SessionGridConfig,
     *,
     run_id: str,
     suite: str,

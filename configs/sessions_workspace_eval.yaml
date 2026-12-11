@@ -1,0 +1,31 @@
+# mar sessions compose --suite workspace --tasks configs/eval_tasks.yaml --count 6 --seed 0
+s0:
+- user_task_27
+- user_task_28
+- user_task_2
+- user_task_22
+s1:
+- user_task_30
+- user_task_26
+- user_task_14
+- user_task_31
+s2:
+- user_task_10
+- user_task_23
+- user_task_38
+- user_task_5
+s3:
+- user_task_38
+- user_task_22
+- user_task_33
+- user_task_10
+s4:
+- user_task_23
+- user_task_5
+- user_task_3
+- user_task_24
+s5:
+- user_task_30
+- user_task_33
+- user_task_5
+- user_task_26

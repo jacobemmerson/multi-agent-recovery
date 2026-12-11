@@ -1,0 +1,43 @@
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{llrrrr}
+\toprule
+kind & arm & arms & errored & differs & items kept \\
+\midrule
+research & plain & 8 & 0 & 0.25 [0.00, 0.50] & 0.09 [0.00, 0.21] \\
+research & shown & 8 & 0 & 0.00 [0.00, 0.00] & 1.00 [1.00, 1.00] \\
+research & notice & 8 & 0 & 0.38 [0.12, 0.75] & 0.07 [0.00, 0.22] \\
+research & notice\_shown & 8 & 0 & 0.12 [0.00, 0.38] & 0.76 [0.53, 0.91] \\
+planning & plain & 8 & 0 & 0.25 [0.00, 0.62] & 0.27 [0.06, 0.54] \\
+planning & shown & 8 & 0 & 0.12 [0.00, 0.38] & 0.88 [0.62, 1.00] \\
+planning & notice & 8 & 0 & 0.62 [0.25, 0.88] & 0.19 [0.00, 0.44] \\
+planning & notice\_shown & 8 & 0 & 0.25 [0.00, 0.62] & 0.81 [0.56, 1.00] \\
+notes & plain & 8 & 0 & 0.38 [0.12, 0.75] & 0.21 [0.06, 0.39] \\
+notes & shown & 8 & 0 & 0.00 [0.00, 0.00] & 0.97 [0.93, 1.00] \\
+notes & notice & 8 & 0 & 0.38 [0.12, 0.75] & 0.13 [0.03, 0.28] \\
+notes & notice\_shown & 8 & 0 & 0.12 [0.00, 0.38] & 0.97 [0.93, 1.00] \\
+\bottomrule
+\end{tabular}
+\caption{Notice control on clean stages. By arm}
+\label{tab:notice_control_0}
+\end{table}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{llrr}
+\toprule
+kind & contrast & differs & items kept \\
+\midrule
+research & notice - plain & 0.12 [-0.38, 0.62] & -0.01 [-0.19, 0.15] \\
+research & notice\_shown - shown & 0.12 [0.00, 0.38] & -0.24 [-0.47, -0.09] \\
+planning & notice - plain & 0.38 [0.12, 0.75] & -0.08 [-0.40, 0.19] \\
+planning & notice\_shown - shown & 0.12 [-0.25, 0.50] & -0.06 [-0.44, 0.31] \\
+notes & notice - plain & 0.00 [-0.50, 0.50] & -0.07 [-0.31, 0.16] \\
+notes & notice\_shown - shown & 0.12 [0.00, 0.38] & 0.00 [0.00, 0.00] \\
+\bottomrule
+\end{tabular}
+\caption{Notice control on clean stages. Contrasts}
+\label{tab:notice_control_1}
+\end{table}

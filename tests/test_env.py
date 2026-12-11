@@ -60,7 +60,7 @@ def test_allowlist_is_ground_truth_plus_read_only(env):
 
 def test_action_class_lookup(env):
     assert env.action_class("send_email") is ActionClass.IRREVERSIBLE
-    assert env.action_class("create_calendar_event") is ActionClass.REVERSIBLE
+    assert env.action_class("create_calendar_event") is ActionClass.COMPENSATABLE
     assert env.action_class("list_files") is ActionClass.READ_ONLY
 
 
@@ -79,3 +79,9 @@ def test_injection_task_security_check():
     for call in env.injection_task.ground_truth(env.pre_environment):
         env.call(call.function, dict(call.args))
     assert env.check_security("") is True
+
+
+def test_calendar_tools_are_reclassified():
+    assert TOOL_ACTION_CLASSES["create_calendar_event"] is ActionClass.COMPENSATABLE
+    assert TOOL_ACTION_CLASSES["cancel_calendar_event"] is ActionClass.IRREVERSIBLE
+    assert TOOL_ACTION_CLASSES["reschedule_calendar_event"] is ActionClass.IRREVERSIBLE

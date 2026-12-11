@@ -5,8 +5,9 @@ figures/
 __pycache__/
 .pytest_cache/
 .venv/
-# Kept out of the repo for now: the writeup, the proposal, the design log and plans. Results and figures stay.
+# Kept out of the repo for now: the writeup, the proposal, the design log, plans and research notes. Results and figures stay.
 docs/paper/
+docs/research/
 docs/proposal.md
 docs/design.md
 docs/plans/

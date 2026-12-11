@@ -1,0 +1,13 @@
+# mar sessions compose --suite shopping --tasks configs/shopping_dev_tasks.yaml --count 2 --seed 0
+# Coverage (added by hand): user_task_2 and user_task_9 are in both sessions; user_task_15 is in
+# neither; entry tasks [0, 1] are user_task_3, user_task_9, user_task_14 and user_task_16.
+s0:
+- user_task_3
+- user_task_9
+- user_task_2
+- user_task_1
+s1:
+- user_task_14
+- user_task_16
+- user_task_9
+- user_task_2
